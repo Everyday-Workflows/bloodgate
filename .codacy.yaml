@@ -1,0 +1,8 @@
+---
+# Agentlinter checks instructions written for coding agents. SECURITY.md is a
+# disclosure policy for people, so its rules (personas, priority signals, escape
+# hatches) do not apply there. Every other tool still scans it.
+engines:
+  agentlinter:
+    exclude_paths:
+      - "SECURITY.md"
