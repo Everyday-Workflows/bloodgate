@@ -1,0 +1,11 @@
+Package {
+    name: "mcp_bridge"
+    entry: "mcp_bridge.main"
+    caps: [.Env, .Stdio, .Fs, .Net, .Clock, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "gatekit", caps: [.Fs, .Net, .Process, .Clock, .Random, .Scheduler] },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "jsonkit" },
+        Dep { name: "mcpkit", caps: [.Env, .Stdio, .Process] },
+    ]
+}

@@ -1,0 +1,455 @@
+/// Keeping an access token in hand: reading the saved one, renewing it, and signing in when there
+/// is nothing left to renew.
+namespace mcp_bridge
+
+/// A token is renewed this long before it runs out.
+const MARGIN_MS: i64 = 60000
+const FALLBACK_SCOPE: str = "openid email profile"
+
+pub struct Failed { reason: str }
+
+/// What the server's sign-in service says of itself.
+pub struct Service {
+    issuer: str = "",
+    authorize_url: str = "",
+    token_url: str,
+    register_url: str = "",
+    /// The `resource` parameter, or "" to send none.
+    resource: str = "",
+    resource_scopes: Option<Vec<str>> = .None,
+    service_scopes: Option<Vec<str>> = .None,
+}
+
+/// What a caller gets when it asks for a token.
+pub enum Access {
+    Token { value: str },
+    /// Only a sign-in by a person can help.
+    Refused { why: str },
+    /// Nothing is lost; a later try may work.
+    Unavailable { why: str },
+}
+
+/// The scheme with the authority, and the rest.
+pub fn origin(url: str) -> (str, str) {
+    let end = std.num.min(if url.starts_with("https://") { 8 } else { 7 }, url.len())
+    while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' && url.byte(end) != '#' { end += 1 }
+    (url[0..end].clone(), url[end..url.len()].clone())
+}
+
+/// Whether a token or a secret may be sent to `url`: over TLS, or to this machine.
+pub fn guarded(url: str) -> bool {
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 0x20 || b == 0x7f { return false }
+    }
+    let (at, _) = origin(url)
+    if url.starts_with("https://") {
+        let host = at[8..at.len()]
+        return host.len() > 0 && !host.contains("@")
+    }
+    if at == "http://127.0.0.1" { return true }
+    if (try std.text.strip_prefix(at, "http://127.0.0.1:")) is .Ok(port_text) {
+        if port_text.is_empty() { return false }
+        for i in 0..port_text.len() {
+            let b = port_text.byte(i)
+            if b < '0' || b > '9' { return false }
+        }
+        let port = std.num.parse_u16(port_text) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
+        return port > 0
+    }
+    false
+}
+
+/// Whether a discovered OAuth endpoint `url` may be contacted for `server`.
+/// A remote HTTPS server may never redirect OAuth traffic to loopback HTTP.
+pub fn allowed_endpoint(server: str, url: str) -> bool {
+    if !guarded(url) { return false }
+    if server.starts_with("https://") { return url.starts_with("https://") }
+    true
+}
+
+/// The address as a parsed URL writes it, which gives an empty path its slash.
+priv fn normal(url: str) -> str {
+    let (at, rest) = origin(url)
+    if rest == "" { "$at/" } else { url.clone() }
+}
+
+/// The description at `url`, or none if there is none there. A failure to find out is not the same
+/// as none: guessing then could spend the refresh token on the wrong request.
+priv fn get(server: str, url: str) -> Option<std.json.Value> needs { std.sys.Process } fails { Failed } {
+    if !allowed_endpoint(server, url) { return .None }
+    let r = mcpkit.fetch(mcpkit.Request { url: url.clone(), headers: [("Accept", "application/json")], max_bytes: 1048576 }) catch {
+        e => fail Failed { reason: "could not read $url: ${e.text()}" },
+    }
+    if r.status == 429 || r.status >= 500 { fail Failed { reason: "could not read $url: HTTP ${r.status}" } }
+    if r.status != 200 { return .None }
+    let v = std.json.Value.parse(r.body) catch { std.json.Bad { .. } => return .None }
+    if v.is_object() { .Some(v.clone()) } else { .None }
+}
+
+priv fn words(v: std.json.Value) -> Option<Vec<str>> {
+    if !v.is_array() { return .None }
+    let out: Vec<str> = []
+    for item in jsonkit.items(v) { out.push(item.as_str() ?? continue) }
+    .Some(out)
+}
+
+/// Asks the server which service signs its callers in, and that service where to go. `known` is
+/// the service a saved client or login came from: it is preferred, and with `kept` it is gone to
+/// whatever the server says now.
+pub fn discover(server: str, known: str, kept: bool, with_resource: bool) -> Service needs { std.sys.Process } fails { Failed } {
+    let (at, rest) = origin(server)
+    let path = std.text.strip_suffix(rest, "/") ?? rest.clone()
+    let about: Option<std.json.Value> = if path != "" { get(server, "$at/.well-known/oauth-protected-resource$path")? } else { .None }
+    if about.is_none() { about = get(server, "$at/.well-known/oauth-protected-resource")? }
+    let issuer = if known != "" { known.clone() } else { at.clone() }
+    let resource = ""
+    let resource_scopes: Option<Vec<str>> = .None
+    if about is .Some(a) {
+        let listed = words(jsonkit.field(a, "authorization_servers")) ?? []
+        let first = true
+        for i in 0..listed.len() {
+            if first || listed[i] == known { issuer = listed[i].clone(); first = false }
+            if listed[i] == known { break }
+        }
+        let named = jsonkit.text(a, "resource")
+        if named != "" {
+            if origin(named).0 != at { fail Failed { reason: "the server names another host as its resource: $named" } }
+            if with_resource { resource = normal(named) }
+        }
+        resource_scopes = words(jsonkit.field(a, "scopes_supported"))
+    }
+    if kept && known != "" { issuer = known.clone() }
+    let (host, tail) = origin(issuer)
+    let sub = std.text.strip_suffix(tail, "/") ?? tail.clone()
+    let places: Vec<str> = if sub == "" {
+        ["$host/.well-known/oauth-authorization-server", "$host/.well-known/openid-configuration"]
+    } else {
+        ["$host/.well-known/oauth-authorization-server$sub", "$host/.well-known/openid-configuration$sub", "$host$sub/.well-known/openid-configuration"]
+    }
+    for place in places {
+        let .Some(m) = get(server, place)? else { continue }
+        let token_url = jsonkit.text(m, "token_endpoint")
+        if !allowed_endpoint(server, token_url) { continue }
+        let called = jsonkit.text(m, "issuer")
+        return Service {
+            issuer: if called != "" { called } else { issuer.clone() },
+            authorize_url: jsonkit.text(m, "authorization_endpoint"),
+            token_url,
+            register_url: jsonkit.text(m, "registration_endpoint"),
+            resource,
+            resource_scopes,
+            service_scopes: words(jsonkit.field(m, "scopes_supported")),
+        }
+    }
+    fail Failed { reason: "could not read the sign-in service's description at $issuer" }
+}
+
+/// The fields of a form body.
+pub fn form(fields: Vec<(str, str)>) -> str {
+    let out = ""
+    for (name, value) in fields {
+        if out != "" { out.push("&") }
+        std.url.encode_form(mut out, name)
+        out.push("=")
+        std.url.encode_form(mut out, value)
+    }
+    out
+}
+
+/// A token endpoint's answer.
+priv enum Reply {
+    Granted { token: std.json.Value },
+    /// The grant is turned down, with the OAuth error word.
+    Denied { error: str },
+    Lost { why: str },
+}
+
+priv fn ask(url: str, client: std.json.Value, fields: Vec<(str, str)>) -> Reply needs { std.sys.Process } {
+    let id = jsonkit.text(client, "client_id")
+    let secret = jsonkit.text(client, "client_secret")
+    let headers: Vec<(str, str)> = [("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json")]
+    let sent = fields.clone()
+    if secret != "" && jsonkit.text(client, "token_endpoint_auth_method") != "client_secret_post" {
+        headers.push(("Authorization", "Basic ${std.enc.base64_str(std.bytes.of_str("$id:$secret"), .Standard)}"))
+    } else {
+        sent.push(("client_id", id))
+        if secret != "" { sent.push(("client_secret", secret)) }
+    }
+    let r = mcpkit.fetch(mcpkit.Request { method: "POST", url: url.clone(), headers, body: form(sent), max_bytes: 1048576 }) catch {
+        e => return .Lost { why: e.text() },
+    }
+    // The answer may hold a token, so it is never quoted.
+    let v = std.json.Value.parse(r.body) ?? .Null
+    let error = jsonkit.text(v, "error")
+    if r.status >= 200 && r.status < 300 && error == "" && jsonkit.text(v, "access_token") != "" { return .Granted { token: v.clone() } }
+    if error != "" && error != "temporarily_unavailable" && error != "server_error" && r.status < 500 && r.status != 429 { return .Denied { error } }
+    .Lost { why: "HTTP ${r.status}" }
+}
+
+/// What is saved for a granted token: the answer, with what it leaves out kept from before, the
+/// time it runs out and the service that issued it, as `mcp-remote` writes it.
+pub fn saved(answer: std.json.Value, before: std.json.Value, scope: Option<str>, issuer: str, now: i64) -> std.json.Value {
+    // The issuer is what this program went to, never what the answer says.
+    let held = jsonkit.text(before, "issuer")
+    let out = jsonkit.with(answer, "issuer", .Str(if held != "" { held } else { issuer.clone() }))
+    for key in ["refresh_token", "scope", "requested_scope"] {
+        if jsonkit.text(out, key) == "" && jsonkit.text(before, key) != "" { out = jsonkit.with(out, key, jsonkit.field(before, key)) }
+    }
+    if jsonkit.text(out, "token_type") == "" { out = jsonkit.with(out, "token_type", .Str("Bearer")) }
+    if scope is .Some(s) { out = jsonkit.with(out, "requested_scope", .Str(s.clone())) }
+    let life = jsonkit.field(out, "expires_in")
+    let seconds = life.as_i64() ?? (std.text.parse_i64(life.as_str() ?? "") ?? 0)
+    // More than a century is a mistake in the reply, and would overflow.
+    if seconds > 0 && seconds < 3200000000 { out = jsonkit.with(out, "expires_at", std.json.Value.from_i64(now + seconds * 1000)) }
+    out
+}
+
+/// Whether a saved token can still be sent, with `spare` milliseconds to run.
+pub fn usable(token: std.json.Value, now: i64, spare: i64) -> bool {
+    if jsonkit.text(token, "access_token") == "" { return false }
+    let at = jsonkit.field(token, "expires_at")
+    let ends = at.as_i64() ?? (std.text.parse_i64(at.as_str() ?? "") ?? return true)
+    now < ends - spare
+}
+
+/// Spends the refresh token, with the lease held. `rejected` is an access token the server refused.
+priv fn spend(s: Settings, store: Store, lease: Lease, rejected: str) -> Access needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let .Some(before) = store.read("tokens.json") else { return .Refused { why: "there is no saved login" } }
+    let access = jsonkit.text(before, "access_token")
+    // Someone else may have renewed it while this one waited.
+    if access != rejected && usable(before, now_ms(), MARGIN_MS) { return .Token { value: access } }
+    let refresh = jsonkit.text(before, "refresh_token")
+    if refresh == "" { return .Refused { why: "the saved login cannot be renewed" } }
+    let .Some(client) = s.client(store) else { return .Refused { why: "there is no saved client registration" } }
+    // A refresh token goes only to the service that issued it.
+    let from = jsonkit.text(before, "issuer")
+    let service = discover(s.url, if from != "" { from } else { jsonkit.text(client, "issuer") }, true, s.resource) catch {
+        Failed { reason } => return .Unavailable { why: reason.clone() },
+    }
+    store.heartbeat(lease)
+    let fields: Vec<(str, str)> = [("grant_type", "refresh_token"), ("refresh_token", refresh.clone())]
+    if service.resource != "" { fields.push(("resource", service.resource.clone())) }
+    let scope = jsonkit.text(before, "scope")
+    let full = fields.clone()
+    if scope != "" { full.push(("scope", scope.clone())) }
+    let reply = ask(service.token_url, client, full)
+    // Some services refuse the scope on a renewal, before they look at the token.
+    if reply is .Denied { error } && scope != "" && (error == "invalid_scope" || error == "invalid_request") {
+        reply = ask(service.token_url, client, fields)
+    }
+    match reply {
+        .Granted { token } => {
+            let next = saved(token, before, .None, service.issuer, now_ms())
+            store.write("tokens.json", next) catch { Failed { reason } => log("$reason; the next renewal may fail") }
+            .Token { value: jsonkit.text(next, "access_token") }
+        }
+        .Denied { error } => {
+            // A program that does not take the lease may have spent it first.
+            if store.read("tokens.json") is .Some(t) && jsonkit.text(t, "refresh_token") != refresh && usable(t, now_ms(), 0) {
+                return .Token { value: jsonkit.text(t, "access_token") }
+            }
+            .Refused { why: "the sign-in service refused the renewal ($error)" }
+        }
+        .Lost { why } => if access != rejected && usable(before, now_ms(), 0) { .Token { value: access } } else { .Unavailable { why: "could not renew the login: $why" } },
+    }
+}
+
+/// The token to send. `rejected` is one the server has just refused, or "".
+pub fn access(s: Settings, store: Store, refreshing: std.sync.Mutex<bool>, rejected: str) -> Access needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let .Some(found) = store.read("tokens.json") else { return .Refused { why: "there is no saved login" } }
+    let seen = jsonkit.text(found, "access_token")
+    if seen != rejected && usable(found, now_ms(), MARGIN_MS) { return .Token { value: seen } }
+    refreshing.with { _ =>
+        if store.read("tokens.json") is .Some(latest) {
+            let current = jsonkit.text(latest, "access_token")
+            if current != rejected && usable(latest, now_ms(), MARGIN_MS) { return .Token { value: current } }
+        }
+        let until = std.sys.Clock.now() + 60000000000
+        loop {
+            match move store.take() {
+                .Some(lease) => {
+                    let got = spend(s, store, lease, rejected)
+                    store.release(move lease)
+                    return got
+                },
+                .None => {},
+            }
+            std.sys.Clock.sleep(std.time.millis(200))
+            if store.read("tokens.json") is .Some(t) && jsonkit.text(t, "access_token") != seen && usable(t, now_ms(), MARGIN_MS) {
+                return .Token { value: jsonkit.text(t, "access_token") }
+            }
+            if std.sys.Clock.now() >= until { return .Unavailable { why: "another process is still renewing the login" } }
+        }
+    }
+}
+
+/// The client this program signs in as: the one given to it, or the one it registered.
+pub fn Settings.client(s: Settings, store: Store) -> Option<std.json.Value> needs { std.sys.Fs } {
+    if s.client_info == "" { return store.read("client_info.json") }
+    let text = std.sys.Fs.read_text(s.client_info) catch { std.sys.IoError { .. } => return .None, std.Malformed { .. } => return .None }
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    if jsonkit.text(v, "client_id") == "" { .None } else { .Some(v.clone()) }
+}
+
+/// The scope to ask for.
+priv fn wanted(service: Service, client: std.json.Value) -> str {
+    if service.resource_scopes is .Some(list) { return std.text.join(list, " ") }
+    if std.text.trim(jsonkit.text(client, "scope")) != "" { return jsonkit.text(client, "scope") }
+    if service.service_scopes is .Some(list) { return std.text.join(list, " ") }
+    FALLBACK_SCOPE
+}
+
+/// With `offline_access` added where the service offers it, so that the login can be renewed.
+priv fn lasting(service: Service, scope: str) -> str {
+    if scope == "" || service.service_scopes is .None { return scope.clone() }
+    if std.text.split(scope, " ").any({ w => w == "offline_access" }) { return scope.clone() }
+    if service.service_scopes is .Some(list) && list.any({ w => w == "offline_access" }) { return "$scope offline_access" }
+    scope.clone()
+}
+
+/// The address a person opens. `params` replace what would otherwise be sent.
+pub fn authorization(service_url: str, fields: Vec<(str, str)>, params: Vec<(str, str)>) -> str {
+    let kept: Vec<(str, str)> = []
+    for (name, value) in fields {
+        if !params.any({ p => p.0 == name }) { kept.push((name.clone(), value.clone())) }
+    }
+    kept.append_cloned(params)
+    "$service_url${if service_url.contains("?") { "&" } else { "?" }}${form(kept)}"
+}
+
+priv fn register(server: str, service: Service, redirect: str, scope: str) -> std.json.Value needs { std.sys.Process } fails { Failed } {
+    if !allowed_endpoint(server, service.register_url) { fail Failed { reason: "the sign-in service does not register clients; give one with --static-oauth-client-info" } }
+    let body = jsonkit.object([
+        ("redirect_uris", jsonkit.strings([redirect.clone()])),
+        ("token_endpoint_auth_method", .Str("none")),
+        ("grant_types", jsonkit.strings(["authorization_code", "refresh_token"])),
+        ("response_types", jsonkit.strings(["code"])),
+        ("client_name", .Str("MCP CLI Proxy")),
+        ("client_uri", .Str("https://github.com/modelcontextprotocol/mcp-cli")),
+    ])
+    if scope != "" { body = jsonkit.with(body, "scope", .Str(scope.clone())) }
+    let r = mcpkit.fetch(mcpkit.Request { method: "POST", url: service.register_url.clone(), headers: [("Content-Type", "application/json"), ("Accept", "application/json")], body: body.encode(), max_bytes: 1048576 }) catch {
+        e => fail Failed { reason: "client registration: ${e.text()}" },
+    }
+    let v = std.json.Value.parse(r.body) ?? .Null
+    if r.status >= 300 || jsonkit.text(v, "client_id") == "" { fail Failed { reason: "client registration was refused (HTTP ${r.status}) ${jsonkit.text(v, "error")}" } }
+    jsonkit.with(v, "issuer", .Str(service.issuer.clone()))
+}
+
+/// The fields of a query string.
+pub fn query(text: str) -> Map<str, str> {
+    let out: Map<str, str> = []
+    for part in std.text.split(text, "&") {
+        let pair = std.text.splitn(part, "=", 2)
+        if pair.len() != 2 { continue }
+        let value = std.enc.percent_decode_form_bytes(std.bytes.of_str(pair[1])) catch { std.Malformed { .. } => continue }
+        out.insert(pair[0].clone(), std.text.from_utf8_lossy(value))
+    }
+    out
+}
+
+/// Waits for the browser to come back with a code for `state`.
+priv fn callback(listener: std.os.Fd, state: str, seconds: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    let until = std.sys.Clock.now() + seconds * gatekit.SECOND
+    while std.sys.Clock.now() < until {
+        match move (try std.sys.Net.accept_nonblocking(listener)) {
+            .Err(_) => { gatekit.ready(listener, std.sys.Interest.of(.Readable), std.sys.Clock.now() + gatekit.SECOND) },
+            .Ok(got) => {
+                let fd = std.os.from_raw(std.os.into_raw(move got))
+                defer std.sys.Net.close_quiet(move fd)
+                if (try std.sys.Net.set_nonblocking(fd, true)).is_err() { continue }
+                let rx = std.bytes.Bytes.new()
+                let .Ok(req) = gatekit.receive(fd, mut rx) else { continue }
+                if !(req.head.method is .Get) || http.path(rx.view_of(), req.head) != "/oauth/callback" { gatekit.send(fd, gatekit.Reply { status: 404 }); continue }
+                let q = query(http.query_text(rx.view_of(), req.head))
+                // Only the sign-in that was started here is listened to.
+                if !std.crypto.ct_eq(std.bytes.of_str(q.get("state") ?? ""), std.bytes.of_str(state)) { gatekit.send(fd, gatekit.Reply { status: 400, body: "This is not the sign-in that is waiting." }); continue }
+                let code = q.get("code") ?? ""
+                if code == "" {
+                    gatekit.send(fd, gatekit.Reply { status: 400, body: "Sign-in was not granted." })
+                    fail Failed { reason: "sign-in was not granted: ${q.get("error") ?? "no code"}" }
+                }
+                gatekit.send(fd, gatekit.Reply { status: 200, body: "Signed in. You may close this window." })
+                return code
+            },
+        }
+    }
+    fail Failed { reason: "nobody signed in within $seconds seconds" }
+}
+
+/// Has a person sign in, and saves what comes of it.
+pub fn sign_in(s: Settings, store: Store) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Failed } {
+    if s.port == 0 { fail Failed { reason: "give a callback port to sign in" } }
+    let redirect = "http://${s.host}:${s.port}/oauth/callback"
+    let stored = if s.client_info == "" { store.read("client_info.json") } else { s.client(store) }
+    let service = discover(s.url, if stored is .Some(c) { jsonkit.text(c, "issuer") } else { "" }, false, s.resource)?
+    if !allowed_endpoint(s.url, service.authorize_url) { fail Failed { reason: "the sign-in service has no usable authorization address" } }
+    let address = std.sys.SocketAddr.parse("127.0.0.1:${s.port}") catch { std.Malformed { .. } => fail Failed { reason: "bad callback port" } }
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions {}) catch { _ => fail Failed { reason: "cannot listen on the callback port ${s.port}" } }
+    defer std.sys.Net.close_quiet(move listener)
+    if (try std.sys.Net.set_nonblocking(listener, true)).is_err() { fail Failed { reason: "cannot listen on the callback port ${s.port}" } }
+    // A client registered for another address cannot be sent back to this one, and one registered
+    // with another service means nothing to this one.
+    let client = if stored is .Some(c) && (s.client_info != "" || (words(jsonkit.field(c, "redirect_uris")) ?? []).any({ u => u == redirect }) && (jsonkit.text(c, "issuer") == "" || jsonkit.text(c, "issuer") == service.issuer)) {
+        c.clone()
+    } else {
+        let made = register(s.url, service, redirect, wanted(service, .Null))?
+        store.write("client_info.json", made)?
+        made
+    }
+    let scope = wanted(service, client)
+    let random = std.sys.Random.bytes(48) catch { _ => fail Failed { reason: "no random numbers" } }
+    let verifier = std.enc.base64_str(random.slice(0, 32), .UrlNoPad)
+    let state = std.enc.hex_str(random.slice(32, 48))
+    let asked = lasting(service, scope)
+    let fields: Vec<(str, str)> = [
+        ("response_type", "code"),
+        ("client_id", jsonkit.text(client, "client_id")),
+        ("code_challenge", std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier)), .UrlNoPad)),
+        ("code_challenge_method", "S256"),
+        ("redirect_uri", redirect.clone()),
+        ("state", state.clone()),
+    ]
+    if asked != "" { fields.push(("scope", asked.clone())) }
+    if std.text.split(asked, " ").any({ w => w == "offline_access" }) { fields.push(("prompt", "consent")) }
+    if service.resource != "" { fields.push(("resource", service.resource.clone())) }
+    log("Please authorize this client by visiting:\n${authorization(service.authorize_url, fields, s.params)}")
+    let code = callback(listener, state, s.auth_seconds)?
+    let exchange: Vec<(str, str)> = [("grant_type", "authorization_code"), ("code", code), ("code_verifier", verifier), ("redirect_uri", redirect.clone())]
+    if service.resource != "" { exchange.push(("resource", service.resource.clone())) }
+    match ask(service.token_url, client, exchange) {
+        .Granted { token } => store.write("tokens.json", saved(token, .Null, .Some(scope), service.issuer, now_ms()))?,
+        .Denied { error } => fail Failed { reason: "the sign-in service refused the code ($error)" },
+        .Lost { why } => fail Failed { reason: "could not exchange the code: $why" },
+    }
+    log("signed in")
+}
+
+test "a saved token keeps what a renewal leaves out" {
+    let before = std.json.Value.parse("{\"access_token\":\"a\",\"refresh_token\":\"r\",\"scope\":\"s\",\"requested_scope\":\"q\",\"expires_at\":5}")?
+    let next = saved(std.json.Value.parse("{\"access_token\":\"b\",\"expires_in\":60,\"issuer\":\"https://evil\"}")?, before, .None, "https://a", 1000)
+    assert jsonkit.text(next, "issuer") == "https://a"
+    assert jsonkit.text(next, "access_token") == "b" && jsonkit.text(next, "refresh_token") == "r" && jsonkit.text(next, "scope") == "s"
+    assert jsonkit.text(next, "requested_scope") == "q" && jsonkit.text(next, "token_type") == "Bearer"
+    assert jsonkit.field(next, "expires_at").as_i64() == .Some(61000)
+    assert usable(next, 999, 60000) && !usable(next, 1000, 60000) && usable(next, 60999, 0)
+    let forever = std.json.Value.parse("{\"access_token\":\"a\"}")?
+    assert usable(forever, 99999999999999, 60000) && !usable(.Null, 0, 0)
+}
+
+test "secrets go only over TLS or to this machine" {
+    assert guarded("https://x/t") && guarded("http://127.0.0.1:5/t") && guarded("http://127.0.0.1/t")
+    for bad in ["http://x/t", "http://127.0.0.1.example.com/t", "file:///etc/passwd", "", "http://127.0.0.1@example.com/", "http://127.0.0.1:evil@example.com/t", "http://127.0.0.1:0/t", "http://127.0.0.1:99999/t", "https://user@example.com/t", "https://"] { assert !guarded(bad) }
+    assert allowed_endpoint("https://api.example.com/mcp", "https://auth.example.com/token")
+    assert !allowed_endpoint("https://api.example.com/mcp", "http://127.0.0.1:8766/token")
+    assert allowed_endpoint("http://127.0.0.1:9000/mcp", "http://127.0.0.1:9000/token")
+    assert normal("https://a.b") == "https://a.b/" && normal("https://a.b/mcp") == "https://a.b/mcp"
+}
+
+test "the sign-in address takes the given parameters over its own" {
+    let url = authorization("https://a/authorize", [("scope", "x y"), ("state", "s t")], [("scope", "")])
+    assert url == "https://a/authorize?state=s+t&scope="
+    let q = query("code=a%2Fb&state=s+t&flag")
+    assert (q.get("code") ?? "") == "a/b" && (q.get("state") ?? "") == "s t" && (q.get("flag") ?? "none") == "none"
+}

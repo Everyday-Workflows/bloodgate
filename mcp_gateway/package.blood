@@ -1,0 +1,10 @@
+Package {
+    name: "mcp_gateway"
+    entry: "mcp_gateway.main"
+    caps: [.Env, .Fs, .Net, .Process, .Stdio, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "jsonkit" },
+        Dep { name: "gatekit", caps: [.Fs, .Net, .Process, .Clock, .Random, .Scheduler] },
+    ]
+}

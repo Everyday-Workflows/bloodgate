@@ -1,0 +1,117 @@
+/// The HTTP side of an MCP gateway: one request for each connection, and replies as JSON or as an
+/// event stream.
+namespace gatekit
+
+pub const VERSIONS: [str; 5] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
+const WORDS: [(u16, str); 11] = [(200, "OK"), (202, "Accepted"), (400, "Bad Request"), (401, "Unauthorized"), (404, "Not Found"), (405, "Method Not Allowed"), (413, "Content Too Large"), (415, "Unsupported Media Type"), (431, "Request Header Fields Too Large"), (501, "Not Implemented"), (503, "Service Unavailable")]
+
+pub struct Reply { status: u16, body: str = "", headers: str = "" }
+
+/// The protocol version a client is answered with: the one it asked for, or the newest.
+pub fn version(params: std.json.Value) -> str {
+    let asked = jsonkit.text(params, "protocolVersion")
+    for v in VERSIONS { if v == asked { return asked } }
+    VERSIONS[0].clone()
+}
+
+pub fn ready(fd: std.os.Fd, on: std.sys.Interest, until: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let p = std.sys.Poll.open() ?? return false
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    let events: Vec<std.sys.PollEvent> = []
+    (try std.sys.Poll.register(mut p, fd.borrow().raw_fd(), std.sys.Token { raw: 0 }, on)).is_ok()
+        && (try std.sys.Poll.wait(mut p, mut events, .Some(until.saturating_sub(std.sys.Clock.now())))) is .Ok(n) && n > 0
+}
+
+const MAX_BODY: u64 = 4194304
+
+/// The request head that arrives in time, with the byte offset where its body starts, or the
+/// status to refuse it with. 0 for a client that left.
+pub fn receive_head(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> std.Result<(http.RequestHead, u64), u16> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 5 * SECOND
+    let scan: u64 = 0
+    loop {
+        match http.next_head(rx.view_of(), mut scan, http.ConnLimits { max_body: MAX_BODY }) {
+            .Whole { head, end } => return .Ok((head, end)),
+            .Refused { status, .. } => return .Err(status),
+            .More => {},
+        }
+        match try std.sys.Net.recv_upto(fd, mut rx, 65536) {
+            .Ok(n) => if n == 0 { return .Err(0) },
+            .Err(e) => if !(e.kind is .WouldBlock) || !ready(fd, std.sys.Interest.of(.Readable), until) { return .Err(0) },
+        }
+    }
+}
+
+/// The rest of a request whose head has already been accepted.
+pub fn receive_body(fd: std.os.Fd, mut rx: std.bytes.Bytes, head: http.RequestHead, end: u64) -> std.Result<http.WireRequest, u16> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if head.chunked { return .Err(501) }
+    if head.content_length > MAX_BODY || head.content_length > 0xffffffff - end { return .Err(413) }
+    let need = end + head.content_length
+    let until = std.sys.Clock.now() + 15 * SECOND
+    while rx.len() < need {
+        match try std.sys.Net.recv_upto(fd, mut rx, 65536) {
+            .Ok(n) => if n == 0 { return .Err(0) },
+            .Err(e) => if !(e.kind is .WouldBlock) || !ready(fd, std.sys.Interest.of(.Readable), until) { return .Err(0) },
+        }
+    }
+    .Ok(http.WireRequest { head, body: std.bytes.Span { off: end.to_u32(), len: head.content_length.to_u32() } })
+}
+
+/// The request that arrives in time, or the status to refuse it with. 0 for a client that left.
+pub fn receive(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> std.Result<http.WireRequest, u16> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let (head, end) = match receive_head(fd, mut rx) {
+        .Ok(got) => got,
+        .Err(status) => return .Err(status),
+    }
+    receive_body(fd, mut rx, head, end)
+}
+
+/// Writes `text`, giving up on a client that has left or will not read by `until`.
+pub fn push(fd: std.os.Fd, text: str, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(text)
+    let at: u64 = 0
+    while at < tx.len() {
+        match try std.sys.Net.send_from(fd, tx, at) {
+            .Ok(n) => at += n,
+            .Err(e) => if !(e.kind is .WouldBlock) || !ready(fd, std.sys.Interest.of(.Writable), until) { return },
+        }
+    }
+}
+
+pub fn head(status: u16, headers: str) -> str {
+    let word = "Refused"
+    for (s, w) in WORDS { if s == status { word = w.clone() } }
+    "HTTP/1.1 $status $word\r\nCache-Control: no-store\r\nConnection: close\r\n$headers"
+}
+
+pub fn send(fd: std.os.Fd, r: Reply) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let kind = if r.body.starts_with("{") { "Content-Type: application/json\r\n" } else { "" }
+    push(fd, "${head(r.status, r.headers)}${kind}Content-Length: ${r.body.len()}\r\n\r\n${r.body}", std.sys.Clock.now() + 60 * SECOND)
+}
+
+pub fn rpc_error(code: i64, message: str) -> str { "\"error\":{\"code\":$code,\"message\":${js(message)}}" }
+
+pub fn refuse(status: u16, code: i64, message: str) -> Reply { Reply { status, body: "{\"jsonrpc\":\"2.0\",\"id\":null,${rpc_error(code, message)}}" } }
+
+/// The reply to the request `id`, where `body` is its result or error entry.
+pub fn answered(id: str, body: str) -> Reply { Reply { status: 200, body: "{\"jsonrpc\":\"2.0\",\"id\":$id,$body}" } }
+
+pub fn head_header(rx: [u8], head: http.RequestHead, name: str) -> str {
+    let at = http.header(rx, head, name) catch { std.NotFound { .. } => return "" }
+    std.text.from_utf8_lossy(rx[at.off.to_u64()..at.off.to_u64() + at.len.to_u64()])
+}
+
+pub fn header(rx: [u8], req: http.WireRequest, name: str) -> str { head_header(rx, req.head, name) }
+
+/// Takes connections and queues them for the workers until `stop` says to end.
+pub fn accept(listener: std.os.Fd, queue: std.sync.Channel<i32>, stop: () -> bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while !stop() {
+        match move (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(got) => { let _ = queue.send(std.os.into_raw(move got)) },
+            .Err(e) => if e.kind is .WouldBlock { ready(listener, std.sys.Interest.of(.Readable), std.sys.Clock.now() + SECOND) }
+                // Out of descriptors, or a caller that left already.
+                else { std.sys.Clock.sleep(std.time.millis(100)) },
+        }
+    }
+}

@@ -1,0 +1,175 @@
+/// Serves a hosted MCP server over stdio and holds its login, in place of `mcp-remote`.
+///
+/// `mcp-bridge URL [CALLBACK_PORT] [--host NAME] [--auth-timeout SECONDS] [--header-file PATH]
+/// [--static-oauth-client-info @PATH] [--authorize-param KEY=VALUE] [--disable-resource-parameter]`
+///
+/// The arguments and the files under MCP_REMOTE_CONFIG_DIR are those of `mcp-remote` 0.19. When a
+/// person has to sign in, the address to open is written to stderr.
+namespace mcp_bridge
+
+const USAGE: str = "usage: mcp-bridge URL [CALLBACK_PORT] [--host NAME] [--auth-timeout SECONDS] [--header-file PATH] [--static-oauth-client-info @PATH] [--authorize-param KEY=VALUE] [--disable-resource-parameter] [--debug]"
+
+pub struct Settings {
+    url: str,
+    port: u16 = 0,
+    host: str = "localhost",
+    auth_seconds: u64 = 1800,
+    header_file: str = "",
+    headers: Vec<(str, str)> = [],
+    client_info: str = "",
+    params: Vec<(str, str)> = [],
+    resource: bool = true,
+    dir: str = "",
+}
+
+pub fn settings(args: Vec<str>) -> Option<Settings> {
+    if args.is_empty() || !guarded(args[0]) { return .None }
+    let s = Settings { url: args[0].clone() }
+    let params: Map<str, str> = []
+    let at: u64 = 1
+    if args.len() > 1 && !args[1].starts_with("--") {
+        s.port = std.num.parse_u16(args[1]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+        at = 2
+    }
+    while at < args.len() {
+        let flag = args[at].clone()
+        at += 1
+        if flag == "--debug" { continue }
+        if flag == "--disable-resource-parameter" { s.resource = false; continue }
+        if at >= args.len() { return .None }
+        let value = args[at].clone()
+        at += 1
+        if flag == "--host" {
+            if value != "localhost" && value != "127.0.0.1" { return .None }
+            s.host = value
+        }
+        else if flag == "--header-file" { s.header_file = value }
+        else if flag == "--static-oauth-client-info" { s.client_info = std.text.strip_prefix(value, "@") ?? return .None }
+        else if flag == "--auth-timeout" {
+            s.auth_seconds = std.num.parse_u64(value) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+            if s.auth_seconds > 86400 { return .None }
+        } else if flag == "--authorize-param" {
+            let pair = std.text.splitn(value, "=", 2)
+            if pair.len() != 2 || pair[0] == "" { return .None }
+            params.insert(pair[0].clone(), pair[1].clone())
+        } else { return .None }
+    }
+    let keys: Vec<str> = []
+    for (k, _) in params.entries() { keys.push(k.clone()) }
+    keys.sort()
+    for k in keys { s.params.push((k.clone(), params.get(k) ?? "")) }
+    .Some(s)
+}
+
+/// The `Name: value` lines of a header file.
+pub fn header_lines(text: str) -> Option<Vec<(str, str)>> {
+    let out: Vec<(str, str)> = []
+    let authorization = false
+    for line in std.text.split(text, "\n") {
+        let line = std.text.trim(line)
+        if line == "" || line.starts_with("#") { continue }
+        let pair = std.text.splitn(line, ":", 2)
+        if pair.len() != 2 { return .None }
+        let (name, value) = (std.text.trim(pair[0]), std.text.trim(pair[1]))
+        // `mcp-remote` would fill in an environment variable here.
+        if name == "" || name.contains("\r") || name.contains("\0") || value.contains("\r") || value.contains("\0") || value.contains("$${") { return .None }
+        if std.text.lower(name) == "authorization" { authorization = true }
+        out.push((name.clone(), value.clone()))
+    }
+    // Headers stand in for a sign-in, so they must carry one.
+    if authorization { .Some(out) } else { .None }
+}
+
+priv fn Bridge.write(b: Bridge) needs { std.sys.Stdio, std.sys.Process } {
+    loop {
+        let line = b.out.recv() ?? return
+        if line == STOP { std.sys.Process.exit(1) }
+        if !((try std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str("$line\n"))) is .Ok(true)) { std.sys.Process.exit(1) }
+    }
+}
+
+priv fn Bridge.work(b: Bridge, queue: std.sync.Channel<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    loop {
+        let line = queue.recv() ?? return
+        let m = std.json.Value.parse(line) ?? continue
+        let id = jsonkit.field(m, "id").encode()
+        b.forward(line, jsonkit.text(m, "method"), id)
+        b.landed(id)
+    }
+}
+
+/// Requests run side by side. Everything else is sent in the order it came.
+priv fn Bridge.take(b: Bridge, line: str, queue: std.sync.Channel<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let m = std.json.Value.parse(line) catch { std.json.Bad { .. } => return }
+    if !m.is_object() { return }
+    let method = jsonkit.text(m, "method")
+    let id = if method != "" && m.get_view("id") is .Some(v) { v.encode() } else { "" }
+    if method == "notifications/cancelled" { b.cancel(jsonkit.field(jsonkit.field(m, "params"), "requestId").encode()) }
+    if id != "" && method != "initialize" {
+        b.board(id)
+        let _ = queue.send(line.clone())
+    } else {
+        b.forward(line, method, id)
+    }
+}
+
+priv fn serve(b: Bridge) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let queue: std.sync.Channel<str> = std.sync.Channel.new(256)
+    defer std.sync.Channel.release(move queue)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..WORKERS { tasks.push_linear(fork { b.work(queue) }) }
+        let writer = fork { b.write() }
+        let input = std.bytes.Bytes.new()
+        while (std.sys.Stdio.read_in(mut input) ?? 0) > 0 {
+            if input.len() > MAX_REPLY { log("stdin line exceeds maximum size"); break }
+            let from: u64 = 0
+            for i in 0..input.len() {
+                if input.byte(i) != '\n' { continue }
+                let line = std.text.trim(std.text.from_utf8_lossy(input.view_range(from, i)))
+                from = i + 1
+                if line != "" { b.take(line, queue) }
+            }
+            let left = input.len() - from
+            input.copy_within(0, from, left)
+            input.truncate(left)
+        }
+        std.sync.Channel.close(queue)
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks) { move t => t.join_ok() }
+        b.out.close()
+        writer.join_ok()
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    std.sys.Process.ignore_sigpipe()
+    let s = settings(std.os.args()) ?? { log(USAGE); return 2 }
+    if s.header_file != "" {
+        let text = std.sys.Fs.read_text(s.header_file) catch { _ => { log("cannot read the header file"); return 2 } }
+        s.headers = header_lines(text) ?? { log("the header file must hold Name: value lines, with an Authorization one"); return 2 }
+    }
+    s.dir = std.sys.Env.var("MCP_REMOTE_CONFIG_DIR") ?? "${std.sys.Env.var("HOME") ?? ""}/.mcp-auth"
+    if !s.dir.starts_with("/") { log("no directory for saved logins"); return 2 }
+    let b = Bridge.new(move s)
+    defer b.end()
+    provide { std.tasks.PoolTasks } { serve(b) }
+    0
+}
+
+test "the arguments mcp-remote took are read" {
+    let s = settings(["https://mcp.cloudflare.com/mcp", "19876", "--auth-timeout", "1800", "--debug", "--authorize-param", "scope=", "--disable-resource-parameter"]) ?? { assert false; return }
+    assert s.port == 19876 && s.host == "localhost" && !s.resource && s.params.len() == 1 && s.params[0].0 == "scope" && s.params[0].1 == ""
+    let m = settings(["https://mcp.magnific.com", "19893", "--host", "127.0.0.1", "--static-oauth-client-info", "@/a/b.json"]) ?? { assert false; return }
+    assert m.client_info == "/a/b.json" && m.host == "127.0.0.1" && m.resource
+    let f = settings(["https://api.fastmail.com/mcp", "--header-file", "/a/h"]) ?? { assert false; return }
+    assert f.port == 0 && f.header_file == "/a/h"
+    for bad in [Vec<str>.new(), ["http://example.com/mcp"], ["https://a", "x"], ["https://a", "70000"], ["https://a", "--header"], ["https://a", "--transport", "sse-only"], ["https://a", "--authorize-param", "scope"], ["https://a", "--static-oauth-client-info", "{}"]] {
+        assert settings(bad).is_none()
+    }
+}
+
+test "a header file stands in for a sign-in only when it carries one" {
+    let got = header_lines("# token\n Authorization : Bearer a:b \r\nX-A: 1\n\n") ?? { assert false; return }
+    assert got.len() == 2 && got[0].0 == "Authorization" && got[0].1 == "Bearer a:b"
+    for bad in ["", "X-A: 1", "Authorization Bearer", "Authorization: Bearer $${TOKEN}"] { assert header_lines(bad).is_none() }
+}

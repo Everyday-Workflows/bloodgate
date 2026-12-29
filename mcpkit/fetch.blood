@@ -1,0 +1,366 @@
+/// HTTP requests through a child `curl`, so TLS is OpenSSL's and not Blood's own.
+///
+/// The URL, headers and body, which may hold secrets, go to curl on stdin, never as arguments.
+namespace mcpkit
+
+pub struct Request {
+    method: str = "GET"
+    url: str
+    headers: Vec<(str, str)> = []
+    body: str = ""
+    seconds: u64 = 30
+    max_bytes: u64 = 4194304
+    redirects: bool = false
+    no_proxy: bool = false
+    binary: bool = false
+    /// Seconds to connect in, and seconds without a single byte, before giving up. 0 for no such limit.
+    connect: u64 = 0
+    idle: u64 = 0
+    /// Ask for the body as it is, uncompressed.
+    identity: bool = false
+    /// `ADDRESS:PORT` to dial whatever the URL's host is, so that curl looks no name up itself.
+    dial: str = ""
+}
+
+pub struct Response { status: i64, reason: str, headers: str, body: str, bytes: Vec<u8> = [] }
+
+@derive(Copy)
+pub enum FetchError { Invalid, Unreachable, TimedOut, TooLarge }
+
+pub fn FetchError.text(e: FetchError) -> str {
+    match e {
+        .Invalid => "invalid request",
+        .Unreachable => "connection failed",
+        .TimedOut => "timed out",
+        .TooLarge => "response too large",
+    }
+}
+
+/// The first value of a response header, or `""`.
+pub fn Response.header(r: Response, name: str) -> str {
+    let wanted = std.text.lower(name)
+    for line in std.text.split(r.headers, "\n") {
+        if (try std.text.split_once(line, ":")) is .Ok(p) && std.text.lower(p.before) == wanted { return std.text.trim(p.after) }
+    }
+    ""
+}
+
+/// The JSON-RPC messages in a reply, which is one message or an event stream of them.
+pub fn Response.messages(r: Response) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let texts: Vec<str> = []
+    if r.header("content-type").starts_with("text/event-stream") {
+        let data: Vec<str> = []
+        // A stream may end its lines with CR LF. An event counts once its blank line has come.
+        let lines = std.text.split(r.body.replace("\r\n", "\n"), "\n")
+        // What follows the last line end is not a line yet.
+        for line in lines.slice(0, lines.len() - 1) {
+            if line == "" {
+                if !data.is_empty() { texts.push(std.text.join(data, "\n")) }
+                data = []
+            } else if (try std.text.strip_prefix(line, "data:")) is .Ok(rest) {
+                data.push(std.text.strip_prefix(rest, " ") ?? rest.clone())
+            }
+        }
+    } else { texts.push(r.body.clone()) }
+    for t in texts { if (try std.json.Value.parse(t)) is .Ok(v) { out.push(v.clone()) } }
+    out
+}
+
+/// A curl config string. Its escapes cover every byte but NUL, which callers refuse.
+priv fn quoted(s: str) -> str {
+    let out = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    "\"$out\""
+}
+
+/// How much of a body goes in one line. curl takes no config line over 100 KB, and an escape doubles
+/// a character.
+const PART: u64 = 48000
+
+/// The config lines that send `body` as it is.
+pub fn data_lines(body: str) -> str fails { FetchError } {
+    if body == "" { return "" }
+    if body.len() <= PART { return "data-raw = ${quoted(body)}\n" }
+    // Only `json` joins its parts with nothing between them. It would read a part that starts with an
+    // `@` from the file named after it, so no part may.
+    if body.byte(0) == '@' { fail FetchError.Invalid }
+    let out = ""
+    let at: u64 = 0
+    while at < body.len() {
+        let end = std.num.min(at + PART, body.len())
+        while end < body.len() && end > at && (body.byte(end) == '@' || (body.byte(end) >= 0x80 && body.byte(end) < 0xc0)) { end -= 1 }
+        if end == at { fail FetchError.Invalid }
+        out.push("json = ${quoted(body[at..end])}\n")
+        at = end
+    }
+    out
+}
+
+priv fn config(req: Request) -> str fails { FetchError } {
+    if !(req.url.starts_with("https://") || req.url.starts_with("http://")) { fail FetchError.Invalid }
+    let out = "url = ${quoted(req.url)}\nrequest = ${quoted(req.method)}\n"
+    for (name, value) in req.headers {
+        if name.contains("\n") || value.contains("\n") || value.contains("\r") { fail FetchError.Invalid }
+        out.push("header = ${quoted("$name: $value")}\n")
+    }
+    out.push(data_lines(req.body)?)
+    if out.contains("\0") { fail FetchError.Invalid }
+    out
+}
+
+priv fn start(req: Request) -> std.sys.IoChild needs { std.sys.Process } fails { FetchError } {
+    let text = config(req)?
+    let cmd = std.sys.command("curl")
+    // With --include the headers come first. size_header cannot say where they end, since it
+    // counts a proxy's CONNECT reply even when that is suppressed.
+    cmd.args = ["-q", "--silent", "--include", "--suppress-connect-headers", "--no-buffer", "--globoff", "--path-as-is", "--http1.1", "--proto", "=http,https", "--max-time", "${req.seconds}", "--write-out", "\n%{num_redirects} %{http_code}"]
+    if !req.identity { cmd.args.push("--compressed") }
+    if req.connect > 0 { cmd.args.append_cloned(["--connect-timeout", "${req.connect}"]) }
+    if req.idle > 0 { cmd.args.append_cloned(["--speed-limit", "1", "--speed-time", "${req.idle}"]) }
+    if req.dial != "" { cmd.args.append_cloned(["--connect-to", "::${req.dial}"]) }
+    if req.redirects { cmd.args.push("--location"); cmd.args.push("--max-redirs"); cmd.args.push("10") }
+    if req.no_proxy { cmd.args.append_cloned(["--noproxy", "*"]) }
+    cmd.args.append_cloned(["--config", "-"])
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let child = std.sys.spawn_io(cmd, options) catch { _ => fail FetchError.Unreachable }
+    if (try child.write_all(text)) is .Err(_) { child.abort(); fail FetchError.Unreachable }
+    child.close_stdin()
+    child
+}
+
+pub fn fetch(req: Request) -> Response needs { std.sys.Process } fails { FetchError } {
+    read(req, false, { _ => false })?
+}
+
+/// As [[fetch]], but hangs up once `done` accepts the reply so far, for a server that may hold a
+/// finished event stream open.
+pub fn fetch_until(req: Request, done: (Response) -> bool) -> Response needs { std.sys.Process } fails { FetchError } {
+    read(req, true, done)?
+}
+
+priv fn read(req: Request, peek: bool, done: (Response) -> bool) -> Response needs { std.sys.Process } fails { FetchError } {
+    let child = start(req)?
+    let data = std.bytes.Bytes.new()
+    while true {
+        let n = child.read_stdout_some(mut data) catch { _ => { child.abort(); fail FetchError.Unreachable } }
+        if n == 0 { break }
+        if data.len() > req.max_bytes + 1048576 { child.abort(); fail FetchError.TooLarge }
+        if peek && partial(data.view_of()) is .Some(so_far) && done(so_far) { child.abort(); return so_far }
+    }
+    finished(move child)?
+    split(data.view_of(), req.max_bytes, req.binary)?
+}
+
+/// As [[fetch]] with `binary`, but hangs up after the first `limit` bytes of the body and leaves the
+/// rest out.
+pub fn fetch_start(req: Request, limit: u64) -> Response needs { std.sys.Process } fails { FetchError } {
+    let child = start(req)?
+    let data = std.bytes.Bytes.new()
+    let body: Option<(u64, u64)> = .None
+    while true {
+        let n = child.read_stdout_some(mut data) catch { _ => { child.abort(); fail FetchError.Unreachable } }
+        if n == 0 { break }
+        if body.is_none() { body = final_head(data.view_of(), 0) }
+        if body is .Some(head) {
+            let from = head.1 + 4
+            if data.len() >= from + limit {
+                child.abort()
+                let r = reply(std.text.from_utf8_lossy(data.view_range(head.0, head.1)), data.view_range(0, 0))
+                r.bytes = data.view_range(from, from + limit).to_vec()
+                return r
+            }
+        } else if data.len() > 1048576 { child.abort(); fail FetchError.TooLarge }
+    }
+    finished(move child)?
+    split(data.view_of(), limit, true)?
+}
+
+/// Gives `each` the lines of a 200 reply's body as they come, until it answers false, and returns
+/// the status. A reply that breaks off fails, after the lines that did come.
+pub fn fetch_lines(req: Request, each: str -> bool from { each }) -> i64 needs { std.sys.Process } fails { FetchError } {
+    let child = start(req)?
+    let data = std.bytes.Bytes.new()
+    let status: i64 = 0
+    let taken: u64 = 0
+    while true {
+        let seen = data.len()
+        let n = child.read_stdout_some(mut data) catch { _ => { child.abort(); fail FetchError.Unreachable } }
+        if n == 0 { break }
+        taken += n
+        if taken > req.max_bytes { child.abort(); fail FetchError.TooLarge }
+        if status == 0 {
+            let .Some(head) = final_head(data.view_of(), 0) else { continue }
+            status = reply(std.text.from_utf8_lossy(data.view_range(head.0, head.1)), data.view_range(0, 0)).status
+            if status != 200 { child.abort(); return status }
+            data.consume(head.1 + 4)
+            seen = 0
+        }
+        let from: u64 = 0
+        for i in seen..data.len() {
+            if data.byte(i) != '\n' { continue }
+            let line = std.text.from_utf8_lossy(data.view_range(from, i))
+            from = i + 1
+            if !each(std.text.strip_suffix(line, "\r") ?? line) { child.abort(); return status }
+        }
+        data.consume(from)
+    }
+    finished(move child)?
+    if status == 0 { fail FetchError.Unreachable }
+    status
+}
+
+/// Gives `each` the lines of an event stream as they come, for a reply whose status is 200 and
+/// whose type says it is one, until `each` or `keep` answers false. Gives the reply's status and
+/// headers, with the body only if it was not such a stream. `keep` is asked several times a second.
+pub fn fetch_events(req: Request, each: str -> bool from { each }, keep: () -> bool from { keep }) -> Response needs { std.sys.Process } fails { FetchError } {
+    let child = start(req)?
+    let data = std.bytes.Bytes.new()
+    let taken: u64 = 0
+    let head: Option<Response> = .None
+    while true {
+        if !keep() { child.abort(); return head ?? Response { status: 0, reason: "", headers: "", body: "" } }
+        let seen = data.len()
+        let n: u64 = 0
+        match try child.read_stdout_within(mut data, 100000000) {
+            .Ok(got) => n = got,
+            .Err(e) => if e.kind is .TimedOut || e.kind is .WouldBlock { continue } else { child.abort(); fail FetchError.Unreachable },
+        }
+        if n == 0 { break }
+        taken += n
+        if taken > req.max_bytes + 1048576 { child.abort(); fail FetchError.TooLarge }
+        if head.is_none() {
+            if data.len() > 1048576 { child.abort(); fail FetchError.TooLarge }
+            let .Some((at, end)) = final_head(data.view_of(), 0) else { continue }
+            let r = reply(std.text.from_utf8_lossy(data.view_range(at, end)), data.view_range(0, 0))
+            if r.status != 200 || !r.header("content-type").starts_with("text/event-stream") { break }
+            data.consume(end + 4)
+            seen = 0
+            head = .Some(r)
+        }
+        let from: u64 = 0
+        for i in seen..data.len() {
+            if data.byte(i) != '\n' { continue }
+            let line = std.text.from_utf8_lossy(data.view_range(from, i))
+            from = i + 1
+            if !each(std.text.strip_suffix(line, "\r") ?? line) { child.abort(); return head ?? fail FetchError.Unreachable }
+        }
+        data.consume(from)
+    }
+    if head is .Some(r) {
+        finished(move child)?
+        return r.clone()
+    }
+    // Not a stream: the whole reply, read to its end.
+    loop {
+        if !keep() { child.abort(); return Response { status: 0, reason: "", headers: "", body: "" } }
+        match try child.read_stdout_within(mut data, 100000000) {
+            .Ok(n) => if n == 0 { break },
+            .Err(e) => if e.kind is .TimedOut || e.kind is .WouldBlock { continue } else { child.abort(); fail FetchError.Unreachable },
+        }
+        if data.len() > req.max_bytes + 1048576 { child.abort(); fail FetchError.TooLarge }
+    }
+    finished(move child)?
+    split(data.view_of(), req.max_bytes)?
+}
+
+priv fn finished(move child: std.sys.IoChild) needs { std.sys.Process } fails { FetchError } {
+    let exit = child.wait() catch { _ => fail FetchError.Unreachable }
+    if exit is .Code(28) { fail FetchError.TimedOut }
+    if !(exit is .Code(0)) { fail FetchError.Unreachable }
+}
+
+/// Where the final reply's header block starts and ends, past interim replies and `redirects`
+/// followed ones, whose bodies curl leaves out.
+priv fn final_head(all: [u8], redirects: u64) -> Option<(u64, u64)> {
+    let at: u64 = 0
+    let left = redirects
+    while true {
+        let end = at
+        while end + 4 <= all.len && !(all[end] == '\r' && all[end + 1] == '\n' && all[end + 2] == '\r' && all[end + 3] == '\n') { end += 1 }
+        if end + 4 > all.len { return .None }
+        if reply(std.text.from_utf8_lossy(all[at..end]), all[0..0]).status >= 200 {
+            if left == 0 { return .Some((at, end)) }
+            left -= 1
+        }
+        at = end + 4
+    }
+    .None
+}
+
+/// The reply so far, once its headers are in.
+priv fn partial(all: [u8]) -> Option<Response> {
+    let .Some((at, end)) = final_head(all, 0) else { return .None }
+    .Some(reply(std.text.from_utf8_lossy(all[at..end]), all[end + 4..]))
+}
+
+priv fn reply(head: str, body: [u8]) -> Response {
+    let text = std.text.trim(std.text.replace(head, "\r", ""))
+    let words = std.text.splitn(std.text.split(text, "\n")[0], " ", 3)
+    Response {
+        status: if words.len() > 1 { std.text.parse_i64(words[1]) ?? 0 } else { 0 },
+        reason: if words.len() == 3 { words[2].clone() } else { "" },
+        headers: text,
+        body: std.text.from_utf8_lossy(body),
+    }
+}
+
+/// Takes curl's output apart: header blocks, body, newline, redirects followed, space, status.
+priv fn split(all: [u8], max_bytes: u64, binary: bool = false) -> Response fails { FetchError } {
+    let end = all.len
+    while end > 0 && all[end - 1] != '\n' { end -= 1 }
+    if end == 0 { fail FetchError.Unreachable }
+    let counts = std.text.split_once(std.text.from_utf8_lossy(all[end..]), " ") catch { _ => fail FetchError.Unreachable }
+    let redirects = std.text.parse_u64(counts.before) catch { _ => fail FetchError.Unreachable }
+    let status = std.text.parse_i64(counts.after) catch { _ => fail FetchError.Unreachable }
+    let .Some((from, to)) = final_head(all[0..end - 1], redirects) else { fail FetchError.Unreachable }
+    let body = all[to + 4..end - 1]
+    if body.len > max_bytes { fail FetchError.TooLarge }
+    let raw = binary && status >= 200 && status < 300
+    let r = reply(std.text.from_utf8_lossy(all[from..to]), if raw { all[0..0] } else { body })
+    if raw { r.bytes = body.to_vec() }
+    if r.status != status { fail FetchError.Unreachable }
+    r
+}
+
+test "curl output is split at the header size" {
+    let r = split(std.bytes.of_str("HTTP/1.1 302 Found\r\nLocation: /x\r\n\r\nHTTP/1.1 404 Not Found\r\nX-A: b\r\n\r\nbody\r\n\r\n1\n1 404"), 100)?
+    assert r.status == 404 && r.reason == "Not Found" && r.body == "body\r\n\r\n1"
+    assert r.header("x-a") == "b" && r.header("location") == ""
+    assert (try split(std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\nbody\n0 200"), 3)) is .Err(.TooLarge)
+    assert (try split(std.bytes.of_str(""), 3)) is .Err(.Unreachable)
+}
+
+test "a partial reply is seen once its headers are in" {
+    assert partial(std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nA: b\r\n")).is_none()
+    let r = partial(std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nA: b\r\n\r\ndata"))
+    assert r is .Some(got) && got.status == 200 && got.header("a") == "b" && got.body == "data"
+}
+
+test "values cannot escape their curl option" {
+    assert quoted("a\"\\\nurl=b") == "\"a\\\"\\\\\\nurl=b\""
+    assert (try config(Request { url: "file:///etc/passwd" })) is .Err(_)
+    assert (try config(Request { url: "http://x/", headers: [("a", "b\r\nc: d")] })) is .Err(_)
+}
+
+test "a long body goes in parts" {
+    assert (data_lines("") ?? "x") == ""
+    assert (data_lines("@/etc/passwd") ?? "") == "data-raw = \"@/etc/passwd\"\n"
+    let body = "{${"é@\"".repeat(40000)}}"
+    let sent = ""
+    let lines = std.text.split(data_lines(body)?, "\n")
+    for l in lines.slice(0, lines.len() - 1) {
+        assert l.len() < 100000 && l.starts_with("json = \"") && l.ends_with("\"") && l.byte(8) != '@'
+        sent.push(l[8..l.len() - 1].clone().replace("\\\"", "\""))
+    }
+    assert sent == body && lines.len() > 3
+    assert (try data_lines("@".repeat(200000))) is .Err(_)
+    assert (try data_lines("{${"@".repeat(200000)}")) is .Err(_)
+}
+
+test "binary responses keep non UTF-8 bytes without changing error text" {
+    let ok = split(b"HTTP/1.1 200 OK\r\n\r\n\xff\x00\n0 200", 2, true)?
+    assert ok.body.is_empty() && ok.bytes.len() == 2 && ok.bytes[0] == 255 && ok.bytes[1] == 0
+    let bad = split(b"HTTP/1.1 403 No\r\n\r\nbad\n0 403", 3, true)?
+    assert bad.body == "bad" && bad.bytes.is_empty()
+}

@@ -1,0 +1,262 @@
+/// Passing requests to the one server and its answers back.
+///
+/// A single task owns the server. Workers queue lines for it, and it hands each answer to the
+/// worker whose number is in the request's id: the id is a turn times `WORKERS`, plus that number.
+namespace mcp_gateway
+
+pub const WORKERS: u64 = 32
+/// How long the server has to answer a request.
+const CALL_SECONDS: u64 = 300
+/// Progress beyond this many unread messages is dropped, which leaves room for the answer.
+const BACKLOG: u64 = 64
+
+/// The request a worker is waiting for.
+pub struct Flight { session: str = "", request: str = "", cancelled: bool = false }
+
+/// What `initialize` is answered with.
+pub struct Offer { capabilities: str, info: str, instructions: str }
+
+pub struct Relay {
+    key: str,
+    offer: Offer,
+    /// Lines for the server.
+    outbox: std.sync.Channel<str>,
+    /// Lines from the server, for each worker.
+    inboxes: Vec<std.sync.Channel<str>>,
+    flights: std.sync.Mutex<Vec<Flight>>,
+    waiting: std.sync.Atomic<u64>,
+    turn: std.sync.Atomic<u64>,
+}
+
+pub fn Relay.new(key: str, move offer: Offer) -> Relay {
+    let inboxes = Vec.new_linear<std.sync.Channel<str>>()
+    let flights: Vec<Flight> = []
+    for _ in 0..WORKERS {
+        inboxes.push_linear(std.sync.Channel.new(BACKLOG * 2))
+        flights.push(Flight {})
+    }
+    Relay { key: key.clone(), offer, outbox: std.sync.Channel.new(256), inboxes, flights: std.sync.Mutex.new(flights), waiting: std.sync.Atomic.new(0), turn: std.sync.Atomic.new(1) }
+}
+
+pub fn Relay.end(move r: Relay) {
+    let Relay { outbox, inboxes, flights, .. } = move r
+    let _ = flights.into_inner()
+    std.sync.Channel.release(move outbox)
+    Vec.drain_with<std.sync.Channel<str>>(move inboxes) { move c => std.sync.Channel.release(move c) }
+}
+
+/// What the server can do, without what never reaches a client from here: messages of its own.
+pub fn offered(capabilities: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if capabilities is .Object { keys, values } {
+        for i in 0..capabilities.len() {
+            let (name, value) = (keys[i].clone(), values[i].clone())
+            if name == "logging" { continue }
+            if name == "extensions" && value is .Object { keys: names, values: extensions } {
+                let kept = std.json.object()
+                for j in 0..value.len() { kept.push(names[j].clone(), quiet(extensions[j].clone())) }
+                out.push(name, kept.finish())
+                continue
+            }
+            out.push(name, quiet(value))
+        }
+    }
+    out.finish()
+}
+
+/// `v` with whatever promises a message of the server's own taken back.
+priv fn quiet(v: std.json.Value) -> std.json.Value {
+    let out = v.clone()
+    for key in ["listChanged", "subscribe"] {
+        if out.get_view(key).is_some() { out = jsonkit.with(out, key, .Bool(false)) }
+    }
+    out
+}
+
+/// The line that asks the server, under the id `n`. A progress token is made `n` too, so that two
+/// clients' tokens cannot be taken for one another. Gives the client's own token.
+pub fn asking(n: u64, method: str, params: std.json.Value) -> (str, Option<std.json.Value>) {
+    let meta = jsonkit.field(params, "_meta")
+    let token: Option<std.json.Value> = meta.get_view("progressToken").map { move t => t.to_owned() }
+    let sent = if token.is_some() { jsonkit.with(params, "_meta", jsonkit.with(meta, "progressToken", std.json.Value.from_u64(n))) } else { params.clone() }
+    let tail = if sent.is_null() { "" } else { ",\"params\":${sent.encode()}" }
+    ("{\"jsonrpc\":\"2.0\",\"id\":$n,\"method\":${gatekit.js(method)}$tail}", token)
+}
+
+priv fn calling_off(n: u64, why: str) -> str { "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$n,\"reason\":${gatekit.js(why)}}}" }
+
+/// The result or error entry of the server's answer.
+priv fn outcome(m: std.json.Value) -> str {
+    if m.get_view("error") is .Some(e) { return "\"error\":${e.encode()}" }
+    "\"result\":${jsonkit.field(m, "result").encode()}"
+}
+
+/// Whose a message is: the worker's number and the id.
+pub fn addressee(m: std.json.Value) -> Option<(u64, u64)> {
+    let asked = m.get_view("method").is_some()
+    if asked && (m.get_view("id").is_some() || jsonkit.text(m, "method") != "notifications/progress") { return .None }
+    let n = (if asked { jsonkit.field(jsonkit.field(m, "params"), "progressToken") } else { jsonkit.field(m, "id") }).as_u64() ?? return .None
+    .Some((n % WORKERS, n))
+}
+
+/// Carries lines both ways until the server ends.
+pub fn Relay.carry(r: Relay, mut link: gatekit.Link) needs { std.sys.Clock } {
+    loop {
+        let idle = r.waiting.load(.SeqCst) == 0
+        let next: Option<str> = if idle {
+            match r.outbox.recv_timeout(gatekit.SECOND / 5) { .Ok(line) => .Some(move line), .Err(_) => .None }
+        } else {
+            r.outbox.try_recv().ok()
+        }
+        while next is .Some(line) {
+            if (try link.send(line, std.sys.Clock.now() + 60 * gatekit.SECOND, { => false })).is_err() { return }
+            next = r.outbox.try_recv().ok()
+        }
+        // While something is awaited, the server is listened to and the queue looked at in turns.
+        if (try link.pull(if idle { 0 } else { gatekit.SECOND / 500 })).is_err() { return }
+        while link.line() is .Some(line) {
+            let m = std.json.Value.parse(line) ?? continue
+            if m.get_view("method").is_some() && m.get_view("id") is .Some(asked) {
+                // The server is offered nothing, but a ping has to be answered.
+                let answer = if jsonkit.text(m, "method") == "ping" { "\"result\":{}" } else { gatekit.rpc_error(-32601, "Method not found") }
+                if (try link.send("{\"jsonrpc\":\"2.0\",\"id\":${asked.encode()},$answer}", std.sys.Clock.now() + 60 * gatekit.SECOND, { => false })).is_err() { return }
+                continue
+            }
+            let (worker, _) = addressee(m) ?? continue
+            if m.get_view("method").is_some() && r.inboxes[worker].len() >= BACKLOG { continue }
+            let _ = r.inboxes[worker].try_send(line)
+        }
+    }
+}
+
+priv fn Relay.cancel(r: Relay, session: str, request: str) {
+    r.flights.with { mut f =>
+        for i in 0..f.len() {
+            if f[i].request == request && f[i].session == session { f[i].cancelled = true }
+        }
+    }
+}
+
+priv fn Relay.called_off(r: Relay, worker: u64) -> bool { r.flights.with { f => f[worker].cancelled } }
+
+/// Asks the server and writes what comes back to the client.
+priv fn Relay.ask(r: Relay, worker: u64, fd: std.os.Fd, events: bool, session: str, request: str, method: str, params: std.json.Value) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let n = r.turn.fetch_add(1, .SeqCst) * WORKERS + worker
+    let (line, token) = asking(n, method, params)
+    r.flights.with { mut f => f[worker] = Flight { session: session.clone(), request: request.clone() } }
+    // Left from a request that was given up on.
+    while r.inboxes[worker].try_recv() is .Ok(_) {}
+    let _ = r.waiting.fetch_add(1, .SeqCst)
+    defer {
+        let _ = r.waiting.fetch_sub(1, .SeqCst)
+        r.flights.with { mut f => f[worker] = Flight {} }
+    }
+    if events { gatekit.push(fd, "${gatekit.head(200, "Content-Type: text/event-stream\r\n")}\r\n", std.sys.Clock.now() + 60 * gatekit.SECOND) }
+    let until = std.sys.Clock.now() + CALL_SECONDS * gatekit.SECOND
+    let said = std.sys.Clock.now()
+    let out = ""
+    if r.outbox.send(line).is_err() { out = gatekit.rpc_error(-32603, "The server has ended.") }
+    while out == "" {
+        match r.inboxes[worker].recv_timeout(gatekit.SECOND / 4) {
+            .Ok(reply) => {
+                let m = std.json.Value.parse(reply) ?? continue
+                let (_, id) = addressee(m) ?? continue
+                if id != n { continue }
+                if m.get_view("method") is .None { out = outcome(m); continue }
+                if events && token is .Some(own) {
+                    let progress = jsonkit.with(m, "params", jsonkit.with(jsonkit.field(m, "params"), "progressToken", own))
+                    gatekit.push(fd, "event: message\ndata: ${progress.encode()}\n\n", std.sys.Clock.now() + 60 * gatekit.SECOND)
+                }
+            }
+            .Err(e) => if e is .Closed { out = gatekit.rpc_error(-32603, "The server has ended.") },
+        }
+        if out != "" { break }
+        let now = std.sys.Clock.now()
+        if r.called_off(worker) {
+            let _ = r.outbox.try_send(calling_off(n, "The client called it off"))
+            // A cancelled request gets no answer.
+            if !events { gatekit.send(fd, gatekit.Reply { status: 202 }) }
+            return
+        }
+        if now >= until {
+            let _ = r.outbox.try_send(calling_off(n, "Request timed out"))
+            out = gatekit.rpc_error(-32001, "Request timed out")
+        } else if events && now - said >= 15 * gatekit.SECOND {
+            // A comment now and then, so that nothing on the way takes a long call for a dead one.
+            said = now
+            gatekit.push(fd, ": running\n\n", std.sys.Clock.now() + 60 * gatekit.SECOND)
+        }
+    }
+    if events {
+        gatekit.push(fd, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":$request,$out}\n\n", std.sys.Clock.now() + 60 * gatekit.SECOND)
+    } else {
+        gatekit.send(fd, gatekit.answered(request, out))
+    }
+}
+
+/// What `initialize` is answered with.
+pub fn Offer.greeting(o: Offer, params: std.json.Value) -> str {
+    let said = if o.instructions == "" { "" } else { ",\"instructions\":${gatekit.js(o.instructions)}" }
+    "\"result\":{\"protocolVersion\":${gatekit.js(gatekit.version(params))},\"capabilities\":${o.capabilities},\"serverInfo\":${o.info}$said}"
+}
+
+/// Answers a posted message. None if that is done already.
+priv fn Relay.post(r: Relay, worker: u64, fd: std.os.Fd, rx: [u8], req: http.WireRequest) -> Option<gatekit.Reply> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if !gatekit.header(rx, req, "content-type").lower().starts_with("application/json") { return .Some(gatekit.refuse(415, -32000, "Unsupported Media Type: Content-Type must be application/json")) }
+    let from = req.body.off.to_u64()
+    let m = std.json.Value.parse(std.text.from_utf8_lossy(rx[from..from + req.body.len.to_u64()])) catch { std.json.Bad { .. } => return .Some(gatekit.refuse(400, -32700, "Parse error")) }
+    if !m.is_object() || jsonkit.text(m, "jsonrpc") != "2.0" { return .Some(gatekit.refuse(400, -32600, "Invalid Request: one JSON-RPC message is expected")) }
+    let (method, params, session) = (jsonkit.text(m, "method"), jsonkit.field(m, "params"), gatekit.header(rx, req, "mcp-session-id"))
+    let request = if m.get_view("id") is .Some(id) && !id.is_null() { id.encode() } else { "" }
+    if request == "" || method == "" {
+        if method == "notifications/cancelled" && session != "" {
+            let target = jsonkit.field(params, "requestId")
+            if !target.is_null() { r.cancel(session, target.encode()) }
+        }
+        return .Some(gatekit.Reply { status: 202 })
+    }
+    if method == "initialize" {
+        // The session only tells clients' requests apart when one is cancelled. Nothing is kept for
+        // it, so one from before a restart goes on working.
+        let id = std.Uuid.v4() ?? return .Some(gatekit.Reply { status: 503 })
+        return .Some(gatekit.Reply { status: 200, body: "{\"jsonrpc\":\"2.0\",\"id\":$request,${r.offer.greeting(params)}}", headers: "Mcp-Session-Id: $id\r\n" })
+    }
+    if method == "ping" { return .Some(gatekit.answered(request, "\"result\":{}")) }
+    if method == "server/discover" { return .Some(gatekit.answered(request, gatekit.rpc_error(-32601, "Method not found"))) }
+    let events = gatekit.header(rx, req, "accept").contains("text/event-stream")
+    r.ask(worker, fd, events, session, request, method, params)
+    .None
+}
+
+/// Checks the head before reading any body, so an unauthenticated caller cannot stall a worker.
+priv fn Relay.admit(r: Relay, rx: [u8], head: http.RequestHead) -> Option<gatekit.Reply> {
+    let path = http.path(rx, head)
+    if path == "/ping" && head.method is .Get { return .Some(gatekit.Reply { status: 200, body: "pong" }) }
+    if !std.crypto.ct_eq(std.bytes.of_str(gatekit.head_header(rx, head, "x-api-key")), std.bytes.of_str(r.key)) { return .Some(gatekit.refuse(401, 401, "Unauthorized: Invalid or missing API key")) }
+    if path != "/mcp" { return .Some(gatekit.Reply { status: 404 }) }
+    match head.method {
+        .Post => if !gatekit.head_header(rx, head, "content-type").lower().starts_with("application/json") {
+            .Some(gatekit.refuse(415, -32000, "Unsupported Media Type: Content-Type must be application/json"))
+        } else { .None },
+        .Delete => .Some(gatekit.Reply { status: 200 }),
+        _ => .Some(gatekit.Reply { status: 405, headers: "Allow: POST, DELETE\r\n" }),
+    }
+}
+
+pub fn Relay.work(r: Relay, worker: u64, queue: std.sync.Channel<i32>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    loop {
+        let fd = std.os.from_raw(queue.recv() ?? return)
+        defer std.sys.Net.close_quiet(move fd)
+        if (try std.sys.Net.set_nonblocking(fd, true)).is_err() { continue }
+        let rx = std.bytes.Bytes.new()
+        let (head, end) = match gatekit.receive_head(fd, mut rx) {
+            .Err(status) => { if status != 0 { gatekit.send(fd, gatekit.Reply { status }) }; continue }
+            .Ok(got) => got,
+        }
+        if r.admit(rx.view_of(), head) is .Some(reply) { gatekit.send(fd, reply); continue }
+        match gatekit.receive_body(fd, mut rx, head, end) {
+            .Err(status) => if status != 0 { gatekit.send(fd, gatekit.Reply { status }) },
+            .Ok(req) => if r.post(worker, fd, rx.view_of(), req) is .Some(reply) { gatekit.send(fd, reply) },
+        }
+    }
+}

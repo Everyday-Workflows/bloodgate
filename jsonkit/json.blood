@@ -1,0 +1,78 @@
+/// Reads and changes JSON whose shape is only partly known.
+namespace jsonkit
+
+/// The value under `key`, or null.
+pub fn field(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+pub fn text(v: std.json.Value, key: str) -> str { field(v, key).as_str() ?? "" }
+
+/// The entries of a list. Anything else has none.
+pub fn items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List(xs) { for i in 0..v.len() { out.push(xs[i].clone()) } }
+    out
+}
+
+pub fn list(items: Vec<std.json.Value>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new()
+    for x in items { out.push(x.clone()) }
+    .List(move out)
+}
+
+pub fn strings(items: Vec<str>) -> std.json.Value { list(items.map { s => .Str(s.clone()) }) }
+
+/// `v`, or a new object if it is not one, with `key` set. Its other entries keep their order.
+pub fn with(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let found = false
+    if v is .Object { keys, values } {
+        for i in 0..v.len() {
+            if keys[i] == key { found = true }
+            out.push(keys[i], if keys[i] == key { value } else { values[i] })
+        }
+    }
+    if !found { out.push(key, value) }
+    out.finish()
+}
+
+/// An object with these entries.
+pub fn object(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out = std.json.object()
+    for (key, value) in entries { out.push(key, value) }
+    out.finish()
+}
+
+/// `v` with one entry for each key, at every depth: the last, where the first was. What reads the
+/// result cannot disagree with what checked it about which one counts.
+pub fn unique(v: std.json.Value) -> std.json.Value {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..v.len() { out.push(unique(items[i])) }
+            list(out)
+        },
+        .Object { keys, values } => {
+            // Where each key is last. Looking each up in `v` instead would take ages with many keys.
+            let last: Map<str, u64> = []
+            for i in 0..v.len() { last.insert(keys[i].clone(), i) }
+            let out = std.json.object()
+            for i in 0..v.len() {
+                if last.remove(keys[i]) is .Some(at) { out.push(keys[i], unique(values[at])) }
+            }
+            out.finish()
+        },
+        _ => v.clone(),
+    }
+}
+
+test "changes one entry" {
+    let v = std.json.Value.parse("{\"a\":1.50,\"b\":2}")?
+    assert with(v, "a", .Null).encode() == "{\"a\":null,\"b\":2}"
+    assert with(with(v, "c", v), "b", .Bool(true)).encode() == "{\"a\":1.50,\"b\":true,\"c\":{\"a\":1.50,\"b\":2}}"
+    assert with(.Null, "c", .Null).encode() == "{\"c\":null}"
+}
+
+test "the last of several entries counts" {
+    let v = std.json.Value.parse("{\"a\":1,\"b\":[{\"c\":1,\"c\":2}],\"a\":{\"d\":3,\"d\":4}}")?
+    assert unique(v).encode() == "{\"a\":{\"d\":4},\"b\":[{\"c\":2}]}"
+    assert object([("a", .Null), ("b", .Bool(true))]).encode() == "{\"a\":null,\"b\":true}"
+}

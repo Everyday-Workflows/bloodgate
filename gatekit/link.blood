@@ -1,0 +1,141 @@
+/// A stdio MCP server that this program started.
+namespace gatekit
+
+pub const SECOND: u64 = 1000000000
+/// No single JSON-RPC line from a child may grow past this size.
+pub const MAX_LINE: u64 = 67108864
+
+pub linear struct Link { child: std.sys.IoChild, rx: std.bytes.Bytes, seen: u64 = 0, next: u64 = 1, max_line: u64 = MAX_LINE }
+
+/// Why a request got no result.
+pub enum Fault {
+    /// The server answered with this error, and still runs.
+    Refused { error: std.json.Value },
+    Late,
+    Stopped,
+    Gone,
+}
+
+pub fn Fault.word(f: Fault) -> str {
+    match f {
+        .Refused { error } => jsonkit.text(error, "message"),
+        .Late => "no answer in time",
+        .Stopped => "called off",
+        .Gone => "it ended",
+    }
+}
+
+pub fn js(s: str) -> str { std.json.encode(s) }
+
+/// Takes in what the server wrote, waiting up to `ns` for it. `Gone` once it closes its output.
+pub fn Link.pull(mut l: Link, ns: u64) fails { Fault } {
+    match try l.child.read_stdout_within(mut l.rx, ns) {
+        .Ok(n) => if n == 0 { fail .Gone },
+        .Err(e) => if !(e.kind is .TimedOut || e.kind is .WouldBlock) { fail .Gone },
+    }
+    if l.rx.len() > l.max_line { fail .Gone }
+}
+
+/// The next complete line.
+pub fn Link.line(mut l: Link) -> Option<str> {
+    for i in l.seen..l.rx.len() {
+        if l.rx.byte(i) != '\n' { continue }
+        let line = std.text.from_utf8_lossy(l.rx.view_range(0, i))
+        l.rx.consume(i + 1)
+        l.seen = 0
+        return .Some(line)
+    }
+    l.seen = l.rx.len()
+    .None
+}
+
+/// Whether the server still runs. What it wrote since the last answer is dropped.
+pub fn Link.alive(mut l: Link) -> bool {
+    loop {
+        let had = l.rx.len()
+        if (try l.pull(0)).is_err() { return false }
+        let more = l.rx.len() > had
+        while l.line().is_some() {}
+        if !more { return true }
+    }
+}
+
+pub fn Link.send(mut l: Link, line: str, until: u64, stop: () -> bool) needs { std.sys.Clock } fails { Fault } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_str("$line\n")
+    let at: u64 = 0
+    while at < tx.len() {
+        match try l.child.write_some(tx.view_range(at, tx.len())) {
+            .Ok(n) => { at += n; continue }
+            // Full: the server is slow, or waits for its own output to be read.
+            .Err(e) => if !(e.kind is .WouldBlock) { fail .Gone },
+        }
+        if stop() { fail .Stopped }
+        if std.sys.Clock.now() >= until { fail .Late }
+        l.pull(SECOND / 200)?
+    }
+}
+
+/// Sends a request and waits up to `ns` for its result. `stop` is asked several times a second.
+/// `params` is JSON.
+pub fn Link.request(mut l: Link, method: str, params: str, ns: u64, stop: () -> bool) -> std.json.Value needs { std.sys.Clock } fails { Fault } {
+    let id = l.next
+    l.next += 1
+    let until = std.sys.Clock.now() + ns
+    l.send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${js(method)},\"params\":$params}", until, stop)?
+    loop {
+        while l.line() is .Some(line) {
+            let m = std.json.Value.parse(line) ?? continue
+            if m.get_view("method").is_some() {
+                // This program offers its servers nothing, but a ping has to be answered.
+                if m.get_view("id") is .Some(asked) {
+                    let answer = if jsonkit.text(m, "method") == "ping" { "\"result\":{}" } else { "\"error\":{\"code\":-32601,\"message\":\"Method not found\"}" }
+                    l.send("{\"jsonrpc\":\"2.0\",\"id\":${asked.encode()},$answer}", until, stop)?
+                }
+                continue
+            }
+            if jsonkit.field(m, "id").as_u64() != .Some(id) { continue }
+            if m.get_view("error") is .Some(e) { fail .Refused { error: e.to_owned() } }
+            return jsonkit.field(m, "result")
+        }
+        if stop() { fail .Stopped }
+        let now = std.sys.Clock.now()
+        if now >= until { fail .Late }
+        l.pull(std.num.min(until - now, SECOND / 5))?
+    }
+}
+
+/// Everything a paged listing holds under `key`.
+pub fn Link.listing(mut l: Link, method: str, key: str, stop: () -> bool) -> Vec<std.json.Value> needs { std.sys.Clock } fails { Fault } {
+    let out: Vec<std.json.Value> = []
+    let params = "{}"
+    for _ in 0..1000 {
+        let page = l.request(method, params, 60 * SECOND, stop)?
+        for item in jsonkit.items(jsonkit.field(page, key)) { out.push(item.clone()) }
+        let cursor = jsonkit.text(page, "nextCursor")
+        if cursor == "" { break }
+        params = "{\"cursor\":${js(cursor)}}"
+    }
+    out
+}
+
+/// Ends the server: its input first, so that it can clean up, then by force.
+pub fn Link.close(move l: Link) needs { std.sys.Process } {
+    l.child.close_stdin()
+    let _ = try l.child.wait_within(2 * SECOND)
+    let Link { child, .. } = move l
+    child.abort()
+}
+
+/// Starts `cmd`, whose input and output must be pipes, and greets it as `client`. Also gives what
+/// it says of itself.
+pub fn start(cmd: std.sys.Command, options: std.sys.SpawnOptions, client: str, ns: u64, stop: () -> bool) -> (Link, std.json.Value) needs { std.sys.Process, std.sys.Clock } fails { Fault } {
+    let child = std.sys.spawn_io(cmd, options) catch { _ => fail .Gone }
+    let l = Link { child: move child, rx: std.bytes.Bytes.new() }
+    let hello = try {
+        let got = l.request("initialize", "{\"protocolVersion\":${js(VERSIONS[0])},\"capabilities\":{},\"clientInfo\":{\"name\":${js(client)},\"version\":\"1.0.0\"}}", ns, stop)?
+        l.send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", std.sys.Clock.now() + 10 * SECOND, stop)?
+        got
+    } catch { why => { l.close(); fail why } }
+    (move l, hello)
+}

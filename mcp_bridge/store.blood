@@ -1,0 +1,103 @@
+/// The saved logins, in the files and under the names `mcp-remote` 0.19 uses, so that either
+/// program can carry on from the other's sign-in.
+namespace mcp_bridge
+
+/// How long a refresh may hold its lease before others take it for abandoned.
+const LEASE_MS: i64 = 30000
+
+pub struct Store { dir: str, prefix: str }
+
+pub linear struct Lease { lock: std.sys.Fs.Lock, nonce: str }
+
+/// The name a server's files go under: MD5 of the address and any extra sign-in parameters.
+/// `params` must be sorted by key.
+pub fn server_hash(url: str, params: Vec<(str, str)>) -> str {
+    let text = url.clone()
+    if !params.is_empty() {
+        let parts: Vec<str> = []
+        for (k, v) in params { parts.push("${std.json.encode(k)}:${std.json.encode(v)}") }
+        text.push("|{${std.text.join(parts, ",")}}")
+    }
+    std.enc.hex_str(std.crypto.md5(std.bytes.of_str(text)))
+}
+
+pub fn Store.new(base: str, hash: str) -> Store {
+    let dir = "$base/mcp-remote-v1"
+    Store { dir: dir.clone(), prefix: "$dir/${hash}_" }
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000 }
+
+/// The saved object, or none if there is no readable one.
+pub fn Store.read(s: Store, name: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${s.prefix}$name") catch { std.sys.IoError { .. } => return .None, std.Malformed { .. } => return .None }
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    if v.is_object() { .Some(v.clone()) } else { .None }
+}
+
+/// Saves it whole or not at all, for the owner alone.
+pub fn Store.write(s: Store, name: str, v: std.json.Value) needs { std.sys.Fs } fails { Failed } {
+    let lost = Failed { reason: "could not save $name" }
+    std.sys.Fs.make_dir_all(s.dir) catch { _ => fail lost }
+    let file = std.sys.AtomicFile.create("${s.prefix}$name", 0o600) catch { _ => fail lost }
+    if (try file.write_all(std.bytes.of_str(v.encode()))) is .Err(_) {
+        file.abort()
+        fail lost
+    }
+    file.commit_durable(.Stable) catch { _ => fail lost }
+}
+
+/// Whether a lease still belongs to someone: a running process that took it lately.
+priv fn held(v: std.json.Value, now: i64) -> bool needs { std.sys.Fs } {
+    let pid = jsonkit.field(v, "pid").as_u64() ?? return false
+    let at = jsonkit.field(v, "at").as_i64() ?? return false
+    now - at < LEASE_MS && (std.sys.Fs.exists("/proc/$pid") ?? false)
+}
+
+/// Takes the lease that lets one process at a time spend the refresh token. Holds an OS file lock
+/// for the whole renewal while also writing `mcp-remote`'s lease file atomically so both programs
+/// stay out of each other's way.
+pub fn Store.take(s: Store) -> Option<Lease> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if (try std.sys.Fs.make_dir_all(s.dir)) is .Err(_) { return .None }
+    let path = "${s.prefix}refresh_in_progress.json"
+    let lock = match move (try std.sys.Fs.try_lock_path(path, .Exclusive)) {
+        .Ok(opt) => match move opt {
+            .Some(l) => move l,
+            .None => return .None,
+        },
+        .Err(_) => return .None,
+    }
+    let now = now_ms()
+    if s.read("refresh_in_progress.json") is .Some(v) {
+        if held(v, now) { lock.release(); return .None }
+    } else if (try std.sys.Fs.stat(path)) is .Ok(st) {
+        // A freshly created unreadable file may belong to `mcp-remote` between open and write.
+        if now - (st.modified.ns / 1000000) < 5000 { lock.release(); return .None }
+    }
+    let random = std.sys.Random.bytes(16) ?? { lock.release(); return .None }
+    let nonce = std.enc.hex_str(random)
+    let lease = jsonkit.object([("pid", std.json.Value.from_u64(std.os.current_pid().to_u64())), ("nonce", .Str(nonce.clone())), ("at", std.json.Value.from_i64(now))])
+    if (try s.write("refresh_in_progress.json", lease)).is_err() { lock.release(); return .None }
+    .Some(Lease { lock: move lock, nonce })
+}
+
+/// Refreshes the timestamp on a held lease so slow discovery never looks abandoned to `mcp-remote`.
+pub fn Store.heartbeat(s: Store, lease: Lease) needs { std.sys.Fs, std.sys.Clock } {
+    let body = jsonkit.object([("pid", std.json.Value.from_u64(std.os.current_pid().to_u64())), ("nonce", .Str(lease.nonce.clone())), ("at", std.json.Value.from_i64(now_ms()))])
+    let _ = try s.write("refresh_in_progress.json", body)
+}
+
+pub fn Store.release(s: Store, move lease: Lease) needs { std.sys.Fs } {
+    let Lease { lock, nonce } = move lease
+    if s.read("refresh_in_progress.json") is .Some(v) && jsonkit.text(v, "nonce") == nonce {
+        let _ = try std.sys.Fs.remove("${s.prefix}refresh_in_progress.json")
+    }
+    lock.release()
+}
+
+test "files are named as mcp-remote names them" {
+    assert server_hash("https://mcp.cloudflare.com/mcp", [("scope", "")]).starts_with("a031bfe8")
+    assert server_hash("https://mcp.context7.com/mcp/oauth", []).starts_with("339d4d71")
+    assert server_hash("https://mcp.magnific.com", []).starts_with("d26f403b")
+    assert Store.new("/b", "h").prefix == "/b/mcp-remote-v1/h_"
+}

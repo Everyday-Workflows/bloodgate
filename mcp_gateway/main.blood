@@ -1,0 +1,81 @@
+/// Serves one stdio MCP server over HTTP to many clients, in place of `mcp-proxy`.
+///
+/// `mcp-gateway ADDRESS:PORT [--connect-seconds N] -- COMMAND [ARG...]`, with the gateway key in
+/// MCP_PROXY_API_KEY. The one server it starts is shared by all clients. The gateway ends when the
+/// server does, so that systemd starts both afresh. There is no stream for the server's own
+/// messages: only progress on a call reaches a client.
+namespace mcp_gateway
+
+const USAGE: str = "usage: mcp-gateway ADDRESS:PORT [--connect-seconds N] -- COMMAND [ARG...]"
+const KEY: str = "MCP_PROXY_API_KEY"
+
+pub struct Settings { address: std.sys.SocketAddr, connect_seconds: u64, command: str, args: Vec<str> }
+
+pub fn settings(args: Vec<str>) -> Option<Settings> {
+    if args.len() < 3 { return .None }
+    let address = std.sys.SocketAddr.parse(args[0]) catch { std.Malformed { .. } => return .None }
+    let (seconds, at): (u64, u64) = (60, 1)
+    if args[at] == "--connect-seconds" {
+        if args.len() < 5 { return .None }
+        seconds = std.num.parse_u64(args[at + 1]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+        at += 2
+    }
+    if args[at] != "--" || args.len() <= at + 1 || seconds == 0 || seconds > 86400 { return .None }
+    .Some(Settings { address, connect_seconds: seconds, command: args[at + 1].clone(), args: args.slice(at + 2, args.len()) })
+}
+
+priv fn log(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("[mcp-gateway] $line") }
+
+priv fn serve(relay: Relay, move link: gatekit.Link, listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let queue: std.sync.Channel<i32> = std.sync.Channel.new(64)
+    defer std.sync.Channel.release(move queue)
+    let stopping = std.sync.Atomic.new(false)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..WORKERS { tasks.push_linear(fork { relay.work(i, queue) }) }
+        tasks.push_linear(fork { gatekit.accept(listener, queue, { => stopping.load(.SeqCst) }) })
+        relay.carry(mut link)
+        // The server has ended: take no more connections, and let the calls in hand say so.
+        stopping.store(true, .SeqCst)
+        relay.outbox.close()
+        for i in 0..WORKERS { relay.inboxes[i].close() }
+        std.sync.Channel.close(queue)
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks) { move t => t.join_ok() }
+    }
+    link.close()
+}
+
+priv fn run(s: Settings, key: str, environment: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let cmd = std.sys.command(s.command)
+    cmd.args = s.args.clone()
+    cmd.env = .Some(environment.clone())
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let (link, hello) = gatekit.start(cmd, options, "mcp-gateway", s.connect_seconds * gatekit.SECOND, { => false }) catch {
+        why => { log("the server did not start: ${why.word()}"); return 1 }
+    }
+    let offer = Offer {
+        capabilities: offered(jsonkit.field(hello, "capabilities")).encode(),
+        info: jsonkit.field(hello, "serverInfo").encode(),
+        instructions: jsonkit.text(hello, "instructions"),
+    }
+    let listener = std.sys.Net.listen(s.address, std.sys.ListenOptions {}) catch { _ => { log("cannot listen"); link.close(); return 1 } }
+    defer std.sys.Net.close_quiet(move listener)
+    if (try std.sys.Net.set_nonblocking(listener, true)).is_err() { link.close(); return 1 }
+    let relay = Relay.new(key, move offer)
+    defer relay.end()
+    log("serving")
+    serve(relay, move link, listener)
+    log("the server ended")
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    std.sys.Process.ignore_sigpipe()
+    let s = settings(std.os.args()) ?? { log(USAGE); return 2 }
+    let key = std.sys.Env.var(KEY) ?? ""
+    if key == "" { log("$KEY is not set"); return 2 }
+    // The server has no use for the key that guards it.
+    let environment: Vec<str> = []
+    for (name, value) in std.sys.Env.vars() { if name != KEY { environment.push("$name=$value") } }
+    provide { std.tasks.PoolTasks } { run(s, key, environment) }
+}

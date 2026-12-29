@@ -1,0 +1,191 @@
+/// Passing each message from stdin to the hosted server and its answers to stdout.
+namespace mcp_bridge
+
+pub const WORKERS: u64 = 32
+/// The gateway in front gives up at 300 seconds, so nothing is waited for much longer.
+const CALL_SECONDS: u64 = 320
+const MAX_REPLY: u64 = 67108864
+/// Queued in place of a line, ends the program once what came before it is written.
+pub const STOP: str = ""
+
+/// What the server said of the session that `initialize` opened.
+pub struct Session { id: str = "", version: str = "", hello: str = "", epoch: u64 = 0 }
+
+/// A request that has not been answered yet, by its id.
+pub struct Flight { id: str, cancelled: bool = false }
+
+pub struct Bridge {
+    s: Settings,
+    store: Store,
+    /// Lines for stdout.
+    out: std.sync.Channel<str>,
+    session: std.sync.Mutex<Session>,
+    reopening: std.sync.Mutex<bool>,
+    refreshing: std.sync.Mutex<bool>,
+    flights: std.sync.Mutex<Vec<Flight>>,
+}
+
+pub fn Bridge.new(move s: Settings) -> Bridge {
+    let store = Store.new(s.dir, server_hash(s.url, s.params))
+    Bridge { s, store, out: std.sync.Channel.new(256), session: std.sync.Mutex.new(Session {}), reopening: std.sync.Mutex.new(false), refreshing: std.sync.Mutex.new(false), flights: std.sync.Mutex.new(Vec<Flight>.new()) }
+}
+
+pub fn Bridge.end(move b: Bridge) {
+    let Bridge { out, session, reopening, refreshing, flights, .. } = move b
+    let _ = session.into_inner()
+    let _ = reopening.into_inner()
+    let _ = refreshing.into_inner()
+    let _ = flights.into_inner()
+    std.sync.Channel.release(move out)
+}
+
+pub fn log(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("[mcp-bridge] $line") }
+
+pub fn Bridge.board(b: Bridge, id: str) { b.flights.with { mut f => f.push(Flight { id: id.clone() }) } }
+
+pub fn Bridge.cancel(b: Bridge, id: str) {
+    b.flights.with { mut f =>
+        for i in 0..f.len() { if f[i].id == id { f[i].cancelled = true } }
+    }
+}
+
+priv fn Bridge.called_off(b: Bridge, id: str) -> bool {
+    id != "" && b.flights.with { f => f.any({ x => x.id == id && x.cancelled }) }
+}
+
+pub fn Bridge.landed(b: Bridge, id: str) {
+    b.flights.with { mut f =>
+        for i in 0..f.len() {
+            if f[i].id == id { let _ = try f.remove(i); break }
+        }
+    }
+}
+
+priv fn Bridge.fail(b: Bridge, id: str, why: str) needs { std.sys.Stdio } {
+    log(why)
+    if id != "" { let _ = b.out.send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32603,\"message\":${std.json.encode(why)}}}") }
+}
+
+/// Answers, then ends: the gateway starts afresh, and a fresh start can ask for a sign-in.
+priv fn Bridge.give_up(b: Bridge, id: str, why: str) needs { std.sys.Stdio } {
+    b.fail(id, "Sign-in needed: $why")
+    let _ = b.out.send(STOP.clone())
+}
+
+/// One reply as far as it has come.
+priv struct Heard { answered: bool = false, version: str = "" }
+
+/// Passes one of the server's messages on, unless `quiet`, and notes whether it answers `id`.
+priv fn Bridge.hear(b: Bridge, text: str, id: str, quiet: bool, mut heard: Heard) {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return }
+    let all: Vec<std.json.Value> = if v.is_array() { jsonkit.items(v) } else { [v.clone()] }
+    for m in all {
+        if !m.is_object() { continue }
+        if id != "" && m.get_view("method") is .None && m.get_view("id") is .Some(got) && got.encode() == id {
+            heard.answered = true
+            heard.version = jsonkit.text(jsonkit.field(m, "result"), "protocolVersion")
+        }
+        // A message is one line on stdout.
+        let line = if v.is_array() || text.contains("\n") || text.contains("\r") { m.encode() } else { text.clone() }
+        if !quiet { let _ = b.out.send(line) }
+    }
+}
+
+/// Posts `body` and passes on what comes back. Gives the reply's status and new session id.
+priv fn Bridge.post(b: Bridge, body: str, id: str, token: str, session: str, version: str, quiet: bool, mut heard: Heard) -> (i64, str) needs { std.sys.Process } fails { mcpkit.FetchError } {
+    let headers: Vec<(str, str)> = [("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream")]
+    headers.append_cloned(b.s.headers)
+    if token != "" { headers.push(("Authorization", "Bearer $token")) }
+    if session != "" { headers.push(("Mcp-Session-Id", session.clone())) }
+    if version != "" { headers.push(("Mcp-Protocol-Version", version.clone())) }
+    let req = mcpkit.Request { method: "POST", url: b.s.url.clone(), headers, body: body.clone(), seconds: CALL_SECONDS, max_bytes: MAX_REPLY }
+    let data: Vec<str> = []
+    let other = false
+    let r = mcpkit.fetch_events(req, { line =>
+        if line == "" {
+            if !other && !data.is_empty() { b.hear(std.text.join(data, "\n"), id, quiet, mut heard) }
+            data = []
+            other = false
+        } else if line.starts_with("data:") {
+            let rest = line[5..line.len()].clone()
+            data.push(std.text.strip_prefix(rest, " ") ?? rest.clone())
+        } else if line.starts_with("event:") {
+            other = std.text.trim(line[6..line.len()].clone()) != "message"
+        }
+        // A server may hold the stream open after its answer.
+        !heard.answered
+    }, { => !b.called_off(id) })?
+    if !r.header("content-type").starts_with("text/event-stream") && std.text.trim(r.body) != "" { b.hear(r.body, id, quiet, mut heard) }
+    (r.status, r.header("mcp-session-id"))
+}
+
+/// Opens a new session after the server has forgotten the old one.
+priv fn Bridge.reopen(b: Bridge, epoch: u64, token: str) needs { std.sys.Process, std.sys.Stdio } {
+    b.reopening.with { _ =>
+        let (hello, stale) = b.session.with { s => (s.hello.clone(), s.epoch != epoch) }
+        if stale || hello == "" { return }
+        let id = if (try std.json.Value.parse(hello)) is .Ok(m) { jsonkit.field(m, "id").encode() } else { return }
+        let heard = Heard {}
+        let (status, session) = b.post(hello, id, token, "", "", true, mut heard) catch {
+            e => { log("could not open a new session: ${e.text()}"); return }
+        }
+        if status < 200 || status > 299 || !heard.answered { log("could not open a new session: HTTP $status"); return }
+        let version = heard.version.clone()
+        let _ = try b.post("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", "", token, session, version, true, mut heard)
+        b.session.with { mut s =>
+            if s.epoch == epoch { s.id = session.clone(); s.version = version.clone(); s.epoch += 1 }
+        }
+    }
+}
+
+/// Sends one message, signing in or starting over where that helps. `id` is "" for a message that
+/// gets no answer.
+pub fn Bridge.forward(b: Bridge, line: str, method: str, id: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let opening = method == "initialize"
+    let rejected = ""
+    let renewed = false
+    let asked = false
+    let reopened = false
+    loop {
+        if b.called_off(id) { return }
+        let token = ""
+        let note = "the server refused the login"
+        if b.s.headers.is_empty() {
+            match access(b.s, b.store, b.refreshing, rejected) {
+                .Token { value } => token = value,
+                // With nothing to send, the server says whether it wants a login at all.
+                .Refused { why } => note = why,
+                .Unavailable { why } => { b.fail(id, why); return }
+            }
+        }
+        let (session, version, epoch): (str, str, u64) = if opening { ("", "", 0) } else { b.session.with { s => (s.id.clone(), s.version.clone(), s.epoch) } }
+        let heard = Heard {}
+        let (status, issued) = b.post(line, id, token, session, version, false, mut heard) catch {
+            e => { b.fail(id, "upstream MCP: ${e.text()}"); return }
+        }
+        // 0: called off before the server answered.
+        if status == 0 || heard.answered && (status < 200 || status > 299) { return }
+        if status == 401 {
+            if !b.s.headers.is_empty() { b.fail(id, "upstream MCP: HTTP 401, the token in the header file is refused"); return }
+            if token != "" && !renewed { renewed = true; rejected = token.clone(); continue }
+            // With a token just renewed, the server is refusing this request and not the login.
+            if !opening && token != "" { b.fail(id, "upstream MCP: HTTP 401"); return }
+            if !opening || asked { b.give_up(id, note); return }
+            asked = true
+            sign_in(b.s, b.store) catch { Failed { reason } => { b.give_up(id, reason); return } }
+            renewed = false
+            continue
+        }
+        if status == 404 && session != "" && !reopened {
+            reopened = true
+            b.reopen(epoch, token)
+            continue
+        }
+        if status < 200 || status > 299 { b.fail(id, "upstream MCP: HTTP $status"); return }
+        if opening && heard.answered {
+            b.session.with { mut s => s.id = issued.clone(); s.version = heard.version.clone(); s.hello = line.clone(); s.epoch += 1 }
+        }
+        if id != "" && !heard.answered && !b.called_off(id) { b.fail(id, "upstream MCP: the reply ended without an answer") }
+        return
+    }
+}
