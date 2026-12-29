@@ -1,0 +1,38 @@
+# Managed by Everyday-Workflows/ci-workflows. Do not edit in this repository:
+# change callers/ai-ci-doctor.yml there and copy it to every repository.
+#
+# `workflows` lists every repository's default-branch verification workflow by
+# name; names a repository does not have never match. Add a name here (in
+# ci-workflows) when a repository's push workflow is named differently.
+name: AI CI Doctor
+
+"on":
+  workflow_run:
+    workflows: ["CI", "Deploy to Production"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: ID of the failed workflow run to diagnose
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: ai-ci-doctor-${{ inputs.run_id || github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  diagnose:
+    permissions:
+      actions: read
+      issues: write
+    uses: Everyday-Workflows/ci-workflows/.github/workflows/ai-ci-doctor.yml@v2
+    with:
+      project-context: ${{ vars.AI_PROJECT_CONTEXT }}
+      run-id: ${{ inputs.run_id || '' }}
+      claude-model: ${{ vars.CLAUDE_MODEL }}
+      reasoning-effort: ${{ vars.REASONING_EFFORT }}
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
