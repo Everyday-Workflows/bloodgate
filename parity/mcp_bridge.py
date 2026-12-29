@@ -5,6 +5,9 @@ Usage: mcp_bridge.py BLOOD_BINARY [CASE...]
 
 mcp-remote runs where it is installed. Elsewhere Blood is only held to what each case states.
 """
+# The harness reports whatever a case raises, so that one failure does not hide the rest.
+# pylint: disable=broad-exception-caught
+# ruff: noqa: BLE001
 import base64
 import hashlib
 import json
@@ -556,7 +559,7 @@ def one(f, kind, fake):
         bridges.append(bridge)
         return bridge, token
     try: return f(kind, fake, open_)
-    except Exception as e:  # noqa: BLE001 - told again with the program's log
+    except Exception as e:
         raise AssertionError(f"{type(e).__name__}: {e}\n" + "\n".join(b.errors() for b in bridges)) from None
     finally:
         for b in bridges: b.stop()
@@ -614,7 +617,7 @@ def main():
         if ONLY and extra.__name__ not in ONLY: continue
         if extra is handover and not REMOTE.exists(): continue
         try: extra(); print(f"ok   {extra.__name__}")
-        except Exception as e:  # noqa: BLE001 - one failure must not hide the rest
+        except Exception as e:
             failed += 1
             print(f"FAIL {extra.__name__} {type(e).__name__}: {e}")
     print(f"{len(CASES)} cases, {failed} failures")

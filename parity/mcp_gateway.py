@@ -5,6 +5,9 @@ Usage: mcp_gateway.py BLOOD_BINARY [CASE...]
 
 mcp-proxy runs where it is installed. Elsewhere Blood is only held to what each case states.
 """
+# The harness reports whatever a case raises, so that one failure does not hide the rest.
+# pylint: disable=broad-exception-caught
+# ruff: noqa: BLE001
 import json
 import os
 import socket
@@ -167,7 +170,7 @@ def together(*calls):
     out, errors = [None] * len(calls), []
     def run(i, f):
         try: out[i] = f()
-        except Exception as e: errors.append(e)  # noqa: BLE001 - raised again below
+        except Exception as e: errors.append(e)
     threads = [threading.Thread(target=run, args=(i, f)) for i, f in enumerate(calls)]
     for t in threads: t.start()
     for t in threads: t.join(30)
@@ -404,7 +407,7 @@ def main():
             if kind == "node" and not PROXY.exists(): continue
             g = Gateway(kind)
             try: seen[kind] = f(g.ready())
-            except Exception as e:  # noqa: BLE001 - one failure must not hide the rest
+            except Exception as e:
                 failed += 1
                 print(f"FAIL {f.__name__} [{kind}] {type(e).__name__}: {e}\n{g.errors()[-1500:]}")
             finally: g.stop()
@@ -414,7 +417,7 @@ def main():
         else: print(f"ok   {f.__name__} [{'+'.join(seen)}]")
     if not ONLY:
         try: blood_only(); print("ok   command_line_and_start [blood]")
-        except Exception as e:  # noqa: BLE001 - one failure must not hide the rest
+        except Exception as e:
             failed += 1
             print(f"FAIL command_line_and_start {type(e).__name__}: {e}")
     print(f"{len(CASES)} cases, {failed} failures")
