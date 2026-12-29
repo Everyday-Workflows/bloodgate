@@ -5,7 +5,16 @@ Usage: mcp_gateway.py BLOOD_BINARY [CASE...]
 
 mcp-proxy runs where it is installed. Elsewhere Blood is only held to what each case states.
 """
-import json, os, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 BLOOD = Path(sys.argv[1]).resolve()
@@ -135,8 +144,8 @@ class Gateway:
         extra = ["--connect-seconds", str(connect)] if connect else []
         if kind == "blood": cmd = [str(BLOOD), f"127.0.0.1:{self.port}", *extra, "--", *server]
         else: cmd = ["/usr/bin/node", str(PROXY), "--port", str(self.port), "--host", "127.0.0.1", "--", *server]
-        self.err = open(self.dir / "err", "w")
-        self.p = subprocess.Popen(cmd, env={"PATH": "/usr/bin:/bin", "HOME": str(self.dir), "MCP_PROXY_API_KEY": KEY, "OTHER": "kept", **(env or {})}, stdout=self.err, stderr=self.err)
+        # The program keeps its own copy of the log file.
+        with open(self.dir / "err", "w") as err: self.p = subprocess.Popen(cmd, env={"PATH": "/usr/bin:/bin", "HOME": str(self.dir), "MCP_PROXY_API_KEY": KEY, "OTHER": "kept", **(env or {})}, stdout=err, stderr=err)
 
     def ready(self):
         until = time.time() + 20
@@ -158,7 +167,7 @@ def together(*calls):
     out, errors = [None] * len(calls), []
     def run(i, f):
         try: out[i] = f()
-        except BaseException as e: errors.append(e)
+        except Exception as e: errors.append(e)  # noqa: BLE001 - raised again below
     threads = [threading.Thread(target=run, args=(i, f)) for i, f in enumerate(calls)]
     for t in threads: t.start()
     for t in threads: t.join(30)
@@ -395,7 +404,7 @@ def main():
             if kind == "node" and not PROXY.exists(): continue
             g = Gateway(kind)
             try: seen[kind] = f(g.ready())
-            except BaseException as e:
+            except Exception as e:  # noqa: BLE001 - one failure must not hide the rest
                 failed += 1
                 print(f"FAIL {f.__name__} [{kind}] {type(e).__name__}: {e}\n{g.errors()[-1500:]}")
             finally: g.stop()
@@ -405,7 +414,9 @@ def main():
         else: print(f"ok   {f.__name__} [{'+'.join(seen)}]")
     if not ONLY:
         try: blood_only(); print("ok   command_line_and_start [blood]")
-        except BaseException as e: failed += 1; print(f"FAIL command_line_and_start {type(e).__name__}: {e}")
+        except Exception as e:  # noqa: BLE001 - one failure must not hide the rest
+            failed += 1
+            print(f"FAIL command_line_and_start {type(e).__name__}: {e}")
     print(f"{len(CASES)} cases, {failed} failures")
     sys.exit(1 if failed else 0)
 
