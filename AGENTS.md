@@ -3,10 +3,10 @@
 ## Repository map
 
 - `workspace.blood`, `package.lock`: Blood `0.0.25` workspace manifest and locked package hashes (`http` and its transitive packages).
-- `mcp_gateway/`: `mcp-gateway` executable — Streamable HTTP (`/mcp`) gateway in front of one stdio MCP server.
-- `mcp_bridge/`: `mcp-bridge` executable — stdio-to-HTTP OAuth 2.1 PKCE / static-header bridge compatible with `mcp-remote` 0.19 files.
+- `mcp_gateway/`: `mcp-gateway` executable — Streamable HTTP (`/mcp`) gateway in front of one stdio MCP (Model Context Protocol) server.
+- `mcp_bridge/`: `mcp-bridge` executable — stdio-to-HTTP bridge using OAuth 2.1 with PKCE (Proof Key for Code Exchange) or static headers, compatible with `mcp-remote` 0.19 files.
 - `gatekit/`: shared HTTP wire framing (`wire.blood`) and stdio child link (`link.blood`).
-- `mcpkit/`: `fetch.blood` — HTTP and SSE client delegated to system `curl` via stdin (keeps secrets out of `argv` and TLS on OpenSSL).
+- `mcpkit/`: `fetch.blood` — HTTP and SSE (server-sent events) client delegated to system `curl` via stdin (keeps secrets out of `argv` and TLS on OpenSSL).
 - `jsonkit/`: pure JSON helpers (`caps: []`).
 - `parity/mcp_gateway.py`, `parity/mcp_bridge.py`: end-to-end behavioral test suites against local loopback fakes.
 - `.github/workflows/`: `ci.yml` (required `verify` check on PRs and pushes to `main`) and `release.yml` (attested `v*` tag releases).
@@ -55,7 +55,7 @@ Do not relax any of the following without updating `SECURITY.md` and adding regr
   - `MCP_PROXY_API_KEY` is read from env and stripped from the child process environment.
   - Request body cap (4 MiB), call timeout (300 s), and child stdout line cap (64 MiB in `gatekit/link.blood`) stay enforced.
   - Empty `Mcp-Session-Id` never cancels another caller's in-flight request.
-  - `server/discover` returns JSON-RPC `-32601` so MCP `2026-07-28` clients fall back cleanly to `2025-11-25` `initialize`.
+  - `server/discover` returns JSON-RPC (remote procedure call) error `-32601` so MCP `2026-07-28` clients fall back cleanly to `2025-11-25` `initialize`.
 - **`mcp-bridge`:**
   - Stay format-compatible with `mcp-remote` 0.19 files under `$MCP_REMOTE_CONFIG_DIR/mcp-remote-v1/<md5>_{tokens,client_info,refresh_in_progress}.json`.
   - Write credential files atomically with mode `0600`; serialize rotating refresh-token renewals with OS `flock`, fresh-file checks, and lease heartbeat (`mcp_bridge/store.blood`, `mcp_bridge/oauth.blood`).
@@ -65,7 +65,10 @@ Do not relax any of the following without updating `SECURITY.md` and adding regr
 
 ## Contribution and CI rules
 
-- `main` is protected by ruleset + `.github/CODEOWNERS` (`* @AutomatorAlex`): work on a feature/fix branch and open a pull request; squash merge only.
-- Pin every third-party GitHub Action in `.github/workflows/` to a full commit SHA with a version comment.
-- Keep `ci.yml` read-only (`permissions: contents: read`) and keep build/test steps isolated from release-publishing credentials in `release.yml`.
+- `main` is protected by a ruleset and `.github/CODEOWNERS` (`* @AutomatorAlex`).
+- Work on a feature or fix branch and open a pull request.
+- Squash merge only.
+- Pin every third-party GitHub Action in `.github/workflows/` to a full 40-character commit hash with a version comment.
+- Keep `ci.yml` read-only (`permissions: contents: read`).
+- In `release.yml`, no job that builds or tests may hold release-publishing credentials.
 - Never commit secrets, real `~/.mcp-auth` files, or private infrastructure details.
