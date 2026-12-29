@@ -14,15 +14,15 @@ Measured on Linux x86_64 against Node.js `mcp-proxy@6.7.19` and `mcp-remote@0.19
 
 | Metric | Node (`mcp-proxy` / `mcp-remote`) | Blood (`bloodgate`) | Improvement |
 |---|---:|---:|---|
-| Binary size | Node + `node_modules` | **918 KiB** (`mcp-gateway`) / **1.1 MiB** (`mcp-bridge`) | Single static-style native binaries |
+| Binary size (Linux x86_64, `glibc 2.34+` PIE) | Node + `node_modules` | **776 KiB** (`mcp-gateway`) / **987 KiB** (`mcp-bridge`) release (`918 KiB` / `1.1 MiB` local) | Self-contained native binaries (no Node runtime) |
 | Gateway cold start | 237 ms | **16.6 ms** | **14× faster** |
 | Bridge cold `initialize` | 205 ms | **6.5 ms** | **31× faster** |
 | Typical gateway RSS | ~125 MiB | **5–17 MiB** | **~7–24× less RAM** |
 | Typical bridge RSS | ~122 MiB | **5–16 MiB** | **~8–25× less RAM** |
-| Fleet of 19 live bridges (gateway + bridge) | ~3.0+ GiB | **694 MiB**\* | **~4.5× less RAM (~2.3 GiB freed)** |
+| 19 live bridges combined (16 `mcp-gateway`, 8 with `mcp-bridge`, + 3 sibling Blood gateways) | ~3.0+ GiB | **694 MiB**\* | **~4.5× less RAM (~2.3 GiB freed)** |
 | Local bridge `tools/call` overhead | 43.7 ms | **4.35 ms** | **10× faster** |
 
-\*Most bridges sit at 5–17 MiB. Two massive upstream catalogs (333 tools and 106 tools) account for 436 MiB of the 694 MiB fleet total due to high-water JSON parse heap retention; the other 17 bridges combined use 258 MiB total.
+\*Typical per-service memory drops ~10–25× (`5–17 MiB` vs `~125 MiB`). Two upstream servers with huge tool catalogs (333 tools and 106 tools) account for 436 MiB of the 694 MiB fleet total due to high-water JSON parse heap retention; the other 17 bridges combined use 258 MiB total.
 
 On local loopback, `mcp-gateway` averages 2.17 ms/call vs 0.83 ms/call for Node `mcp-proxy` because `mcp-gateway` closes each HTTP connection instead of keeping connections alive. On real MCP calls against external APIs or local tools, that 1.3 ms difference is noise while the RAM, startup, and stability gains show up immediately.
 
@@ -101,16 +101,14 @@ mcp-bridge https://mcp.example.com/mcp 19876 \
 
 ### Combining both under `systemd`
 
-Put `mcp-gateway` in front of `mcp-bridge` to share one authenticated hosted MCP connection across multiple local clients:
+Put `mcp-gateway` in front of `mcp-bridge` to share one authenticated hosted MCP connection across multiple local clients. Pass `MCP_PROXY_API_KEY` via `EnvironmentFile=` (mode `0600`) so the key never appears in process arguments:
 
-```sh
-#!/bin/sh
-set -eu
-exec /usr/bin/env -i \
-  MCP_PROXY_API_KEY="${MCP_PROXY_API_KEY:?missing MCP_PROXY_API_KEY}" \
-  HOME="$HOME" PATH="/usr/local/bin:/usr/bin:/bin" \
-  MCP_REMOTE_CONFIG_DIR="$HOME/.mcp-auth/example" \
-  /usr/local/bin/mcp-gateway 127.0.0.1:9116 --connect-seconds 3600 \
+```ini
+[Service]
+EnvironmentFile=%h/.config/mcp/shared-key.env
+Environment=MCP_REMOTE_CONFIG_DIR=%h/.mcp-auth/example
+TasksMax=192
+ExecStart=/usr/local/bin/mcp-gateway 127.0.0.1:9116 --connect-seconds 3600 \
   -- /usr/local/bin/mcp-bridge https://mcp.example.com/mcp 19878 \
      --host 127.0.0.1 --auth-timeout 1800
 ```
@@ -121,7 +119,7 @@ exec /usr/bin/env -i \
 
 ### Prebuilt Linux x86_64 binaries (with SLSA provenance)
 
-Download the latest release archive from [GitHub Releases](https://github.com/Everyday-Workflows/bloodgate/releases) and verify both its SHA-256 checksum and GitHub build provenance attestation before installing:
+Requires Linux x86_64 (`glibc 2.34+`) and `curl`. Download the latest release archive from [GitHub Releases](https://github.com/Everyday-Workflows/bloodgate/releases) and verify both its SHA-256 checksum and GitHub build provenance attestation before installing:
 
 ```bash
 VERSION=v0.1.0
@@ -129,7 +127,7 @@ curl -fsSLO "https://github.com/Everyday-Workflows/bloodgate/releases/download/$
 curl -fsSLO "https://github.com/Everyday-Workflows/bloodgate/releases/download/${VERSION}/SHA256SUMS.txt"
 sha256sum -c SHA256SUMS.txt
 gh attestation verify "bloodgate-${VERSION}-linux-x86_64.tar.gz" --repo Everyday-Workflows/bloodgate
-tar -xzf "bloodgate-${VERSION}-linux-x86_64.tar.gz" -C /usr/local/bin
+sudo tar -xzf "bloodgate-${VERSION}-linux-x86_64.tar.gz" -C /usr/local/bin
 ```
 
 ## Building from source
@@ -168,7 +166,8 @@ MCP_REMOTE_BIN=/path/to/mcp-remote/dist/proxy.js make parity-bridge
 
 - **Streamable HTTP only:** legacy `/sse` transport and server-initiated push notifications (`listChanged`, `subscribe`, `logging`) are intentionally omitted; per-call progress notifications over SSE are supported.
 - **No static header env interpolation:** `--header-file` must contain an `Authorization` header and rejects `${VAR}` interpolation.
-- **Platform:** targets Linux (`flock` for refresh-token locking and `curl` for TLS).
+- **Network scope:** `mcp-gateway` is designed for loopback or a trusted LAN; unauthenticated connections are rejected on headers before reading bodies, though a partial header can still hold a worker up to the 5-second header-read timeout.
+- **Platform:** targets Linux x86_64 (`glibc 2.34+`, `flock` for refresh-token locking, and `curl` for TLS).
 - **Blood toolchain:** Blood is pre-alpha (`0.0.25`). All TLS and HTTP client crypto in `mcp-bridge` runs through OpenSSL via `curl`, not Blood's experimental TLS package.
 
 ## Contributing & security
