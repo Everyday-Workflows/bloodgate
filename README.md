@@ -117,6 +117,21 @@ exec /usr/bin/env -i \
 
 > **Note on systemd `TasksMax`:** Because `mcp-gateway` and `mcp-bridge` each run a 32-worker pool, set `TasksMax=192` (or higher) if your unit file previously restricted `TasksMax=64`.
 
+## Installing
+
+### Prebuilt Linux x86_64 binaries (with SLSA provenance)
+
+Download the latest release archive from [GitHub Releases](https://github.com/Everyday-Workflows/bloodgate/releases) and verify both its SHA-256 checksum and GitHub build provenance attestation before installing:
+
+```bash
+VERSION=v0.1.0
+curl -fsSLO "https://github.com/Everyday-Workflows/bloodgate/releases/download/${VERSION}/bloodgate-${VERSION}-linux-x86_64.tar.gz"
+curl -fsSLO "https://github.com/Everyday-Workflows/bloodgate/releases/download/${VERSION}/SHA256SUMS.txt"
+sha256sum -c SHA256SUMS.txt
+gh attestation verify "bloodgate-${VERSION}-linux-x86_64.tar.gz" --repo Everyday-Workflows/bloodgate
+tar -xzf "bloodgate-${VERSION}-linux-x86_64.tar.gz" -C /usr/local/bin
+```
+
 ## Building from source
 
 ### Prerequisites
