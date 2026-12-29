@@ -70,5 +70,5 @@ Do not relax any of the following without updating `SECURITY.md` and adding regr
 - Squash merge only.
 - Pin every third-party GitHub Action in `.github/workflows/` to a full 40-character commit hash with a version comment.
 - Keep `ci.yml` read-only (`permissions: contents: read`).
-- Keep release-publishing credentials out of the `build` job in `release.yml`.
+- In `release.yml`, no job that builds or tests may hold release-publishing credentials.
 - Never commit secrets, real `~/.mcp-auth` files, or private infrastructure details.
