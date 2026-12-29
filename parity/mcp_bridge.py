@@ -5,7 +5,24 @@ Usage: mcp_bridge.py BLOOD_BINARY [CASE...]
 
 mcp-remote runs where it is installed. Elsewhere Blood is only held to what each case states.
 """
-import base64, hashlib, json, os, queue, secrets, socket, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request
+# The harness reports whatever a case raises, so that one failure does not hide the rest.
+# pylint: disable=broad-exception-caught
+# ruff: noqa: BLE001
+import base64
+import hashlib
+import json
+import os
+import queue
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -16,6 +33,10 @@ TMP = Path(tempfile.mkdtemp(prefix="bridge-parity-"))
 
 
 def eq(a, b): assert a == b, f"\n  got  {a!r}\n  want {b!r}"
+
+
+# mcp-remote names its files by the MD5 of the address, so this is a file name and not a safeguard.
+def name_of(text): return hashlib.md5(text.encode(), usedforsecurity=False).hexdigest()
 
 
 def free():
@@ -43,7 +64,7 @@ class Fake:
 
         class H(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
-            def log_message(self, *a): pass
+            def log_message(self, format, *args): pass
             def do_GET(self): fake.get(self)
             def do_POST(self): fake.post(self)
             def do_DELETE(self): fake.say(self, 200)
@@ -155,9 +176,9 @@ class Bridge:
         args = [url or fake.url, str(self.port), "--host", "127.0.0.1", "--auth-timeout", "30", *extra]
         cmd = [str(BLOOD), *args] if kind == "blood" else ["/usr/bin/node", str(REMOTE), *args, "--allow-http"]
         self.log_path = self.dir / f"{kind}-{self.port}.err"
-        self.err = open(self.log_path, "a")
         env = {"PATH": "/usr/bin:/bin", "HOME": str(self.dir), "MCP_REMOTE_CONFIG_DIR": str(self.auth), "BROWSER": "/bin/true"}
-        self.p = subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.err)
+        # The program keeps its own copy of the log file.
+        with open(self.log_path, "a") as err: self.p = subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err)
         self.got = queue.Queue()
         self.all = []
         threading.Thread(target=self.read, daemon=True).start()
@@ -185,7 +206,7 @@ class Bridge:
         kept = []
         while True:
             try: m = self.got.get(timeout=max(0.01, end - time.time()))
-            except queue.Empty: raise AssertionError(f"no answer to {i}\n{self.errors()}")
+            except queue.Empty: raise AssertionError(f"no answer to {i}\n{self.errors()}") from None
             if m.get("id") == i and "method" not in m:
                 for k in kept: self.got.put(k)
                 return m
@@ -222,7 +243,7 @@ def seed(root, fake, port, expires_in=3600, access=None, client=True, url=None):
     """A login as mcp-remote would have saved it."""
     d = root / "auth/mcp-remote-v1"
     d.mkdir(parents=True, exist_ok=True)
-    h = hashlib.md5((url or fake.url).encode()).hexdigest()
+    h = name_of(url or fake.url)
     t = fake.grant()
     if access: t["access_token"] = access
     t["expires_at"] = int((time.time() + expires_in) * 1000)
@@ -235,7 +256,7 @@ def seed(root, fake, port, expires_in=3600, access=None, client=True, url=None):
 def seeded(kind, fake, extra=(), **k):
     root = Path(tempfile.mkdtemp(prefix=kind + "-", dir=TMP))
     port = free()
-    d, h, t = seed(root, fake, port, **k)
+    _, _, t = seed(root, fake, port, **k)
     return Bridge(kind, fake, extra, port, root), t
 
 
@@ -286,7 +307,7 @@ def an_old_token_is_renewed_and_saved(kind, fake, open_):
 
 @case()
 def a_refused_token_is_renewed(kind, fake, open_):
-    b, t = open_(*seeded(kind, fake, access="at-revoked"))
+    b, _ = open_(*seeded(kind, fake, access="at-revoked"))
     fake.access.discard("at-revoked")
     fake.access.clear()
     b.hello()
@@ -415,7 +436,7 @@ def a_renewal_goes_to_the_service_that_issued_the_login(kind, fake, open_):
 
 @case("blood")
 def an_outage_keeps_the_login_and_the_program(kind, fake, open_):
-    b, t = open_(*seeded(kind, fake))
+    b, _ = open_(*seeded(kind, fake))
     b.hello()
     fake.access.clear()
     fake.down = True
@@ -427,9 +448,9 @@ def an_outage_keeps_the_login_and_the_program(kind, fake, open_):
 
 @case("blood")
 def another_process_renewing_is_waited_for(kind, fake, open_):
-    b, t = open_(*seeded(kind, fake, expires_in=-5))
+    b, _ = open_(*seeded(kind, fake, expires_in=-5))
     d = b.auth / "mcp-remote-v1"
-    h = hashlib.md5(fake.url.encode()).hexdigest()
+    h = name_of(fake.url)
     lease = d / f"{h}_refresh_in_progress.json"
     lease.write_text(json.dumps({"pid": os.getpid(), "nonce": "other", "at": int(time.time() * 1000)}))
     def other():
@@ -445,9 +466,9 @@ def another_process_renewing_is_waited_for(kind, fake, open_):
 
 @case("blood")
 def an_empty_fresh_lease_is_not_clobbered(kind, fake, open_):
-    b, t = open_(*seeded(kind, fake, expires_in=-5))
+    b, _ = open_(*seeded(kind, fake, expires_in=-5))
     d = b.auth / "mcp-remote-v1"
-    h = hashlib.md5(fake.url.encode()).hexdigest()
+    h = name_of(fake.url)
     lease = d / f"{h}_refresh_in_progress.json"
     # Simulates another process between CreateNew and write_all.
     lease.write_text("")
@@ -464,9 +485,9 @@ def an_empty_fresh_lease_is_not_clobbered(kind, fake, open_):
 
 @case("blood")
 def a_dead_processs_lease_is_cleared(kind, fake, open_):
-    b, t = open_(*seeded(kind, fake, expires_in=-5))
+    b, _ = open_(*seeded(kind, fake, expires_in=-5))
     done = subprocess.Popen(["/bin/true"]); done.wait()
-    lease = b.auth / "mcp-remote-v1" / f"{hashlib.md5(fake.url.encode()).hexdigest()}_refresh_in_progress.json"
+    lease = b.auth / "mcp-remote-v1" / f"{name_of(fake.url)}_refresh_in_progress.json"
     lease.write_text(json.dumps({"pid": done.pid, "nonce": "gone", "at": int(time.time() * 1000)}))
     at = time.time()
     b.hello()
@@ -501,8 +522,8 @@ def the_authorization_address_takes_given_parameters(kind, fake, open_):
     assert "result" in b.answer(i), b.errors()
     assert "resource" not in q and "resource" not in fake.tokens[0]
     eq(q["scope"], "")
-    name = [n for n in (b.auth / "mcp-remote-v1").iterdir() if n.name.endswith("_tokens.json")][0].name.split("_")[0]
-    eq(name, hashlib.md5((fake.url + '|{"scope":""}').encode()).hexdigest())
+    name = next(n for n in (b.auth / "mcp-remote-v1").iterdir() if n.name.endswith("_tokens.json")).name.split("_")[0]
+    eq(name, name_of(fake.url + '|{"scope":""}'))
     return [sorted(q), name != ""]
 
 
@@ -538,7 +559,7 @@ def one(f, kind, fake):
         bridges.append(bridge)
         return bridge, token
     try: return f(kind, fake, open_)
-    except BaseException as e:
+    except Exception as e:
         raise AssertionError(f"{type(e).__name__}: {e}\n" + "\n".join(b.errors() for b in bridges)) from None
     finally:
         for b in bridges: b.stop()
@@ -569,7 +590,7 @@ def handover():
 
 def command_line():
     for args in ([], ["http://example.com/mcp"], ["https://a.example", "--nope", "1"]):
-        eq(subprocess.run([BLOOD, *args], env={"HOME": str(TMP)}, capture_output=True, timeout=20, stdin=subprocess.DEVNULL).returncode, 2)
+        eq(subprocess.run([BLOOD, *args], env={"HOME": str(TMP)}, capture_output=True, timeout=20, stdin=subprocess.DEVNULL, check=False).returncode, 2)
 
 
 def main():
@@ -587,7 +608,6 @@ def main():
         if set(seen) != want: continue
         # The fake's address differs from run to run.
         text = {k: json.dumps(v, sort_keys=True) for k, v in seen.items()}
-        import re
         text = {k: re.sub(r"127\.0\.0\.1:\d+|client-new|[0-9a-f]{32}", "X", v) for k, v in text.items()}
         if len(text) == 2 and text["node"] != text["blood"]:
             failed += 1
@@ -597,7 +617,9 @@ def main():
         if ONLY and extra.__name__ not in ONLY: continue
         if extra is handover and not REMOTE.exists(): continue
         try: extra(); print(f"ok   {extra.__name__}")
-        except BaseException as e: failed += 1; print(f"FAIL {extra.__name__} {type(e).__name__}: {e}")
+        except Exception as e:
+            failed += 1
+            print(f"FAIL {extra.__name__} {type(e).__name__}: {e}")
     print(f"{len(CASES)} cases, {failed} failures")
     sys.exit(1 if failed else 0)
 
