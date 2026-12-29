@@ -18,6 +18,10 @@ TMP = Path(tempfile.mkdtemp(prefix="bridge-parity-"))
 def eq(a, b): assert a == b, f"\n  got  {a!r}\n  want {b!r}"
 
 
+# mcp-remote names its files by the MD5 of the address, so this is a file name and not a safeguard.
+def name_of(text): return hashlib.md5(text.encode(), usedforsecurity=False).hexdigest()
+
+
 def free():
     with socket.socket() as s: s.bind(("127.0.0.1", 0)); return s.getsockname()[1]
 
@@ -43,7 +47,7 @@ class Fake:
 
         class H(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
-            def log_message(self, *a): pass
+            def log_message(self, format, *args): pass
             def do_GET(self): fake.get(self)
             def do_POST(self): fake.post(self)
             def do_DELETE(self): fake.say(self, 200)
@@ -185,7 +189,7 @@ class Bridge:
         kept = []
         while True:
             try: m = self.got.get(timeout=max(0.01, end - time.time()))
-            except queue.Empty: raise AssertionError(f"no answer to {i}\n{self.errors()}")
+            except queue.Empty: raise AssertionError(f"no answer to {i}\n{self.errors()}") from None
             if m.get("id") == i and "method" not in m:
                 for k in kept: self.got.put(k)
                 return m
@@ -222,7 +226,7 @@ def seed(root, fake, port, expires_in=3600, access=None, client=True, url=None):
     """A login as mcp-remote would have saved it."""
     d = root / "auth/mcp-remote-v1"
     d.mkdir(parents=True, exist_ok=True)
-    h = hashlib.md5((url or fake.url).encode()).hexdigest()
+    h = name_of(url or fake.url)
     t = fake.grant()
     if access: t["access_token"] = access
     t["expires_at"] = int((time.time() + expires_in) * 1000)
@@ -429,7 +433,7 @@ def an_outage_keeps_the_login_and_the_program(kind, fake, open_):
 def another_process_renewing_is_waited_for(kind, fake, open_):
     b, t = open_(*seeded(kind, fake, expires_in=-5))
     d = b.auth / "mcp-remote-v1"
-    h = hashlib.md5(fake.url.encode()).hexdigest()
+    h = name_of(fake.url)
     lease = d / f"{h}_refresh_in_progress.json"
     lease.write_text(json.dumps({"pid": os.getpid(), "nonce": "other", "at": int(time.time() * 1000)}))
     def other():
@@ -447,7 +451,7 @@ def another_process_renewing_is_waited_for(kind, fake, open_):
 def an_empty_fresh_lease_is_not_clobbered(kind, fake, open_):
     b, t = open_(*seeded(kind, fake, expires_in=-5))
     d = b.auth / "mcp-remote-v1"
-    h = hashlib.md5(fake.url.encode()).hexdigest()
+    h = name_of(fake.url)
     lease = d / f"{h}_refresh_in_progress.json"
     # Simulates another process between CreateNew and write_all.
     lease.write_text("")
@@ -466,7 +470,7 @@ def an_empty_fresh_lease_is_not_clobbered(kind, fake, open_):
 def a_dead_processs_lease_is_cleared(kind, fake, open_):
     b, t = open_(*seeded(kind, fake, expires_in=-5))
     done = subprocess.Popen(["/bin/true"]); done.wait()
-    lease = b.auth / "mcp-remote-v1" / f"{hashlib.md5(fake.url.encode()).hexdigest()}_refresh_in_progress.json"
+    lease = b.auth / "mcp-remote-v1" / f"{name_of(fake.url)}_refresh_in_progress.json"
     lease.write_text(json.dumps({"pid": done.pid, "nonce": "gone", "at": int(time.time() * 1000)}))
     at = time.time()
     b.hello()
@@ -502,7 +506,7 @@ def the_authorization_address_takes_given_parameters(kind, fake, open_):
     assert "resource" not in q and "resource" not in fake.tokens[0]
     eq(q["scope"], "")
     name = [n for n in (b.auth / "mcp-remote-v1").iterdir() if n.name.endswith("_tokens.json")][0].name.split("_")[0]
-    eq(name, hashlib.md5((fake.url + '|{"scope":""}').encode()).hexdigest())
+    eq(name, name_of(fake.url + '|{"scope":""}'))
     return [sorted(q), name != ""]
 
 
@@ -569,7 +573,7 @@ def handover():
 
 def command_line():
     for args in ([], ["http://example.com/mcp"], ["https://a.example", "--nope", "1"]):
-        eq(subprocess.run([BLOOD, *args], env={"HOME": str(TMP)}, capture_output=True, timeout=20, stdin=subprocess.DEVNULL).returncode, 2)
+        eq(subprocess.run([BLOOD, *args], env={"HOME": str(TMP)}, capture_output=True, timeout=20, stdin=subprocess.DEVNULL, check=False).returncode, 2)
 
 
 def main():

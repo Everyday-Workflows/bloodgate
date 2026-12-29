@@ -6,3 +6,15 @@ engines:
   agentlinter:
     exclude_paths:
       - "SECURITY.md"
+  # parity/ is a test harness: it asserts, starts the programs under test and
+  # calls its own stand-in server on loopback. These engines report each of those
+  # as a production risk. Pylint, Trivy and the others still scan it.
+  prospector:
+    exclude_paths:
+      - "parity/**"
+  opengrep:
+    exclude_paths:
+      - "parity/**"
+  lizard:
+    exclude_paths:
+      - "parity/**"

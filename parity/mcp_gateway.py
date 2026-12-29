@@ -292,7 +292,7 @@ def cancelling_reaches_the_server(g):
     out, _ = together(call, cancel)
     eq(out, (200, []))
     assert time.time() - at < 5
-    asked = [l for l in g.got("tools/call")][-1]["id"]
+    asked = g.got("tools/call")[-1]["id"]
     soon(lambda: [l["params"]["requestId"] for l in g.got("notifications/cancelled")], [asked])
     eq(a.text(), '["one", {}]')
 
@@ -376,8 +376,8 @@ def a_call_in_hand_hears_that_the_server_ended(g):
 
 def blood_only():
     for args in ([], ["127.0.0.1:1"], ["127.0.0.1:1", "--"], ["nowhere", "--", "x"], ["127.0.0.1:1", "--connect-seconds", "0", "--", "x"]):
-        eq(subprocess.run([BLOOD, *args], env={"MCP_PROXY_API_KEY": "k"}, capture_output=True, timeout=20).returncode, 2)
-    eq(subprocess.run([BLOOD, "127.0.0.1:1", "--", "/bin/true"], env={}, capture_output=True, timeout=20).returncode, 2)
+        eq(subprocess.run([BLOOD, *args], env={"MCP_PROXY_API_KEY": "k"}, capture_output=True, timeout=20, check=False).returncode, 2)
+    eq(subprocess.run([BLOOD, "127.0.0.1:1", "--", "/bin/true"], env={}, capture_output=True, timeout=20, check=False).returncode, 2)
     g = Gateway("blood", env={"SLOW_START": "3"}, connect=1)
     eq(g.p.wait(20), 1)
     assert "did not start" in g.errors(), g.errors()
