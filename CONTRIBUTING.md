@@ -41,6 +41,12 @@ MCP_PROXY_BIN=/path/to/mcp-proxy.mjs make parity-gateway
 MCP_REMOTE_BIN=/path/to/mcp-remote/dist/proxy.js make parity-bridge
 ```
 
+## What happens after you open one
+
+- The `verify` check must pass, and a maintainer reviews, approves and squash-merges the change.
+- A maintainer may add the `ai-review` label to a pull request or issue. The `bloodgate-ai-review` app then posts a comment within about an hour. The pull request is read as text and its code is never run.
+- AI comments are advice, not a required check. If one is wrong, say so in a reply; the maintainer decides.
+
 ## License
 
 By contributing, you agree that your contributions will be licensed under the [MIT License](LICENSE).
