@@ -156,6 +156,12 @@ MCP_REMOTE_BIN=/path/to/mcp-remote/dist/proxy.js make parity-bridge
 - **Platform:** targets Linux (`flock` for refresh-token locking and `curl` for TLS).
 - **Blood toolchain:** Blood is pre-alpha (`0.0.25`). All TLS and HTTP client crypto in `mcp-bridge` runs through OpenSSL via `curl`, not Blood's experimental TLS package.
 
+## Contributing & security
+
+- See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, capability rules, and PR checks.
+- See [SECURITY.md](SECURITY.md) for the security model and private vulnerability reporting.
+- Participation is governed by our [Code of Conduct](CODE_OF_CONDUCT.md).
+
 ## License
 
 [MIT](LICENSE)

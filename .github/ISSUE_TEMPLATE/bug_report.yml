@@ -1,0 +1,38 @@
+name: Bug Report
+description: Report a bug in mcp-gateway or mcp-bridge
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - mcp-gateway
+        - mcp-bridge
+        - gatekit / mcpkit / jsonkit
+        - Build / CI
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      description: Command/flags used (redact API keys and OAuth tokens) and MCP client/server involved.
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      placeholder: |
+        - OS / arch: Ubuntu 24.04 x86_64
+        - bloodgate version / commit:
+        - Blood version (if built from source):
+        - curl version:

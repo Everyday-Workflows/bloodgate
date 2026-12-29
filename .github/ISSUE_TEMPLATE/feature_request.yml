@@ -1,0 +1,23 @@
+name: Feature Request
+description: Propose a new capability, flag, or protocol improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do that bloodgate does not currently support?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the CLI flag, protocol behavior, or change you have in mind.
+    validations:
+      required: true
+  - type: textarea
+    id: tradeoffs
+    attributes:
+      label: Security or compatibility considerations
+      description: Any impact on mcp-remote 0.19 compatibility, auth boundaries, or resource caps?
