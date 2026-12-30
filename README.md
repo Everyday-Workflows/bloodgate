@@ -4,9 +4,27 @@
 
 # bloodgate
 
-Native [Model Context Protocol (MCP)](https://modelcontextprotocol.io) HTTP gateway and OAuth 2.1 bridge, written in [Blood](https://github.com/anomalyco/blood).
+**Share one [MCP](https://modelcontextprotocol.io) server across multiple coding sessions.** On Linux x86_64, `mcp-gateway` serves one local stdio process over Streamable HTTP. `mcp-bridge` connects a stdio client to a hosted server and can reuse an existing `mcp-remote` 0.19 login.
 
-Running a fleet of MCP servers behind Node.js wrappers (`mcp-proxy` + `mcp-remote`) burns roughly 125 MiB of RAM per process and half a second of V8 startup per bridge. **bloodgate** replaces both with two small native binaries — `mcp-gateway` and `mcp-bridge` — that boot in milliseconds, cut typical per-service memory by 10–25×, and stay file-format compatible with `mcp-remote` 0.19 logins.
+Both are native binaries written in [Blood](https://github.com/anomalyco/blood). In our [benchmarks](#performance), a typical gateway used **5–17 MiB** of RAM compared with **~125 MiB** for the Node.js `mcp-proxy` wrapper.
+
+## Try bloodgate
+
+[Install the binaries manually](#installing) or give your coding agent the [bloodgate-setup skill](skills/bloodgate-setup/SKILL.md). The skill can verify the release and run a local demo without using your accounts.
+
+```bash
+npx skills add Everyday-Workflows/bloodgate --skill bloodgate-setup
+```
+
+That command installs the instructions. To skip `npx`, open a checkout in your agent and ask it to follow `skills/bloodgate-setup/SKILL.md` directly. Try one of these prompts:
+
+> Use bloodgate-setup to test both binaries locally. Leave my client config unchanged.
+
+> Use bloodgate-setup to share my local MCP server across two sessions. Show me the config change first.
+
+> Use bloodgate-setup to migrate one `mcp-remote` connection and keep my existing login.
+
+Share a server only between trusted sessions that can use the same account and server state. See [usage](#usage) and [limitations](#scope--limitations).
 
 ## Performance
 
