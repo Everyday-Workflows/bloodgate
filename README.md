@@ -10,7 +10,7 @@ Both are native binaries written in [Blood](https://github.com/anomalyco/blood).
 
 ## Try bloodgate
 
-[Install the binaries manually](#installing) or give your coding agent the [bloodgate-setup skill](skills/bloodgate-setup/SKILL.md). The skill can verify the release and run a local demo without using your accounts.
+[Install the binaries manually](#installing) or give your coding agent the [bloodgate-setup skill](skills/bloodgate-setup/SKILL.md). The skill uses the GitHub CLI to verify the release and runs a local demo without touching your MCP logins or client settings.
 
 ```bash
 npx skills add Everyday-Workflows/bloodgate --skill bloodgate-setup

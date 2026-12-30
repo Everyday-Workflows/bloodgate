@@ -2,6 +2,8 @@
 name: bloodgate-setup
 description: Set up or try Bloodgate on Linux. Use for a local demo, sharing a stdio MCP server with mcp-gateway, or connecting to a hosted MCP server with mcp-bridge, including migrations from mcp-proxy or mcp-remote.
 license: MIT
+metadata:
+  author: Everyday Workflows
 ---
 
 # Set up Bloodgate
@@ -20,7 +22,7 @@ All gateway clients share the same child, permissions and state. Keep separate p
 
 ## Verify the release
 
-Check `uname -sm` and `getconf GNU_LIBC_VERSION` on the target host. The prebuilt binaries require Linux x86_64 with glibc 2.34 or newer. Check for `curl`, `tar`, `sha256sum` and a GitHub CLI with `gh attestation verify`. Report any missing prerequisite before changing the host.
+Check `uname -sm` and `getconf GNU_LIBC_VERSION` on the target host. The prebuilt binaries require Linux x86_64 with glibc 2.34 or newer. Check for `curl`, `tar`, `sha256sum`, Git, Python 3 and an authenticated GitHub CLI with `gh attestation verify`. Report any missing prerequisite before changing the host.
 
 Use a fresh private staging directory. Run this block as one shell command; keep the printed path as `stage` for later steps. Stop on any verification failure. Remove the directory you created on exit, including on failure.
 
@@ -31,9 +33,8 @@ printf 'Staging directory: %s\n' "$stage"
 cd "$stage"
 version=v0.1.0
 archive="bloodgate-$version-linux-x86_64.tar.gz"
-base="https://github.com/Everyday-Workflows/bloodgate/releases/download/$version"
-curl -q -fsSLO "$base/$archive"
-curl -q -fsSLO "$base/SHA256SUMS.txt"
+gh release download "$version" --repo Everyday-Workflows/bloodgate \
+  --pattern "$archive" --pattern SHA256SUMS.txt
 gh attestation verify "$archive" --repo Everyday-Workflows/bloodgate
 sha256sum -c SHA256SUMS.txt
 tar -xzf "$archive" mcp-gateway mcp-bridge
@@ -41,9 +42,14 @@ tar -xzf "$archive" mcp-gateway mcp-bridge
 
 ## Local demo
 
-Use Python 3 and a trusted Bloodgate checkout. If the skill was installed alone, run `git clone --depth 1 --branch v0.1.0 https://github.com/Everyday-Workflows/bloodgate.git "$stage/source"`. Run these commands from the checkout root with `stage` set to the absolute path above. The tests start loopback servers and use temporary credentials.
+Use the test harness from the same release, even inside another checkout. Set `stage` to the absolute path printed above. The tests start loopback servers and use temporary credentials.
 
 ```sh
+set -eu
+cd "${stage:?Set stage to the verified release directory}"
+git clone --depth 1 --branch v0.1.0 https://github.com/Everyday-Workflows/bloodgate.git source
+cd source
+test "$(git rev-parse HEAD)" = b23b45d852927fcd2cef85e8687e5b415d7e1505
 env -u MCP_PROXY_BIN TMPDIR="$stage" python3 -B parity/mcp_gateway.py "$stage/mcp-gateway" guarded lists two_clients_do_not_cross
 env -u MCP_REMOTE_BIN TMPDIR="$stage" python3 -B parity/mcp_bridge.py "$stage/mcp-bridge" a_saved_login_is_used a_header_file_needs_no_sign_in
 ```
